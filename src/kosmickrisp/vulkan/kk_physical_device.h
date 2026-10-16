@@ -113,4 +113,10 @@ kk_gpu_supports_depth_bounds(const struct kk_device_info *info)
 #define KK_USE_WSI_PLATFORM
 #endif
 
+static inline bool
+kk_has_native_sampler_minmax(const struct kk_physical_device *pdev)
+{
+   return pdev->info.gpu_apple_family >= 10;
+}
+
 #endif // KK_PHYSICAL_DEVICE_H
