@@ -268,6 +268,10 @@ struct kk_cmd_buffer {
       mtl_counter_heap *heap;
       uint32_t index;
    } ts_shared;
+   /* The device's timestamp counter-heap entries this command buffer samples
+    * into (uint32_t), held until it is reset or destroyed, when it can no
+    * longer be pending. */
+   struct util_dynarray ts_entries;
    /* Deferred writes due to being mid render encoder */
    struct util_dynarray post_render_writes;
 
