@@ -31,6 +31,7 @@ static const char *texop_names[] = {
    ENUM(has_custom_border_color_agx),
    ENUM(custom_border_color_agx),
    ENUM(sampler_minmax_kk),
+   ENUM(image_flags_kk),
    ENUM(hdr_dim_nv),
    ENUM(tex_type_nv),
    ENUM(sample_pos_nv),
