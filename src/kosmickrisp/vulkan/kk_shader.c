@@ -182,6 +182,7 @@ enum kk_feature_key {
    KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED = BITFIELD_BIT(2),
    /* Fragment shaders carry the variant that counts their invocations */
    KK_FEAT_PIPELINE_STATISTICS_QUERY = BITFIELD_BIT(3),
+   KK_FEAT_SAMPLER_MINMAX = BITFIELD_BIT(4),
 };
 
 static enum kk_feature_key
@@ -189,6 +190,8 @@ kk_make_feature_key(const struct vk_features *feats,
                     const struct kk_physical_device *pdev)
 {
    enum kk_feature_key key = 0;
+   if (feats->samplerFilterMinmax && !kk_has_native_sampler_minmax(pdev))
+      key |= KK_FEAT_SAMPLER_MINMAX;
    if (feats->customBorderColors)
       key |= KK_FEAT_CUSTOM_BORDER;
    if (feats->nullDescriptor)
@@ -814,6 +817,9 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
 
    if (features & KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED)
       NIR_PASS(_, nir, kk_nir_lower_image_view_min_lod);
+
+   if (features & KK_FEAT_SAMPLER_MINMAX)
+      NIR_PASS(_, nir, kk_nir_lower_sampler_minmax);
 
    /* Descriptor lowering needs to happen after lowering blend since we will
     * generate a nir_intrinsic_load_blend_const_color_rgba which gets lowered by
