@@ -17,6 +17,7 @@
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
 #include "util/format/u_format.h"
+#include "util/u_math.h"
 
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
@@ -117,6 +118,41 @@ kk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    }
 }
 
+/* Metal's copies write nothing for a level of a sparse compressed texture past
+ * the last one of its grid of blocks when the level has no memory, where other
+ * levels give zeros. Such a level is one block. */
+static bool
+copy_skips_nonresident_level(const struct kk_image *image,
+                             const struct kk_image_plane *plane, uint32_t level)
+{
+   const enum pipe_format format = plane->layout.format.pipe;
+
+   if (!image->sparse || !util_format_is_compressed(format))
+      return false;
+
+   const uint32_t blocks =
+      MAX2(util_format_get_nblocksx(format, plane->layout.width_px),
+           util_format_get_nblocksy(format, plane->layout.height_px));
+   return level > util_logbase2(blocks);
+}
+
+static void
+copy_texture_to_buffer(mtl_compute_encoder *encoder,
+                       const struct kk_image *image,
+                       const struct kk_image_plane *plane,
+                       struct mtl_buffer_image_copy *copy)
+{
+   /* residencyNonResidentStrict wants zeros */
+   if (copy_skips_nonresident_level(image, plane, copy->image_level)) {
+      mtl_fill_buffer(encoder, copy->buffer, copy->buffer_offset_B,
+                      util_format_get_blocksize(plane->layout.format.pipe), 0u);
+      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+
+   mtl_copy_from_texture_to_buffer(encoder, copy);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                          const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
@@ -143,7 +179,7 @@ kk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
       {
          info.mtl_data.image_slice = slice;
          info.mtl_data.buffer_offset_B = buffer_offset;
-         mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
+         copy_texture_to_buffer(encoder, image, plane, &info.mtl_data);
          buffer_offset += info.buffer_slice_size_B;
       }
    }
@@ -215,6 +251,16 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
       dst_size.x *= util_format_get_blockwidth(dst_format);
       dst_size.y *= util_format_get_blockheight(dst_format);
       dst_size.z *= util_format_get_blockdepth(dst_format);
+
+      /* Metal wants a size that ends at the edge of the level where a block
+       * reaches past it */
+      const uint32_t level = region->dstSubresource.mipLevel;
+      dst_size.x =
+         MIN2(dst_size.x, u_minify(dst_plane->layout.width_px, level) -
+                             region->dstOffset.x);
+      dst_size.y =
+         MIN2(dst_size.y, u_minify(dst_plane->layout.height_px, level) -
+                             region->dstOffset.y);
    }
 
    /* After adjusting for compression, sanitize destination extents for 1D/2D */
@@ -249,7 +295,7 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
       info.mtl_data.image_level = region->srcSubresource.mipLevel;
       info.mtl_data.buffer_offset_B = buffer_offset;
       info.mtl_data.options = src_options;
-      mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
+      copy_texture_to_buffer(encoder, src, src_plane, &info.mtl_data);
 
       mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT,
                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
@@ -273,7 +319,8 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
 
 static bool
 can_do_image_to_image_copy(struct kk_image *src, uint32_t src_index,
-                           struct kk_image *dst, uint32_t dst_index)
+                           struct kk_image *dst, uint32_t dst_index,
+                           const VkImageCopy2 *region)
 {
    struct kk_image_plane *src_plane = &src->planes[src_index];
    struct kk_image_plane *dst_plane = &dst->planes[dst_index];
@@ -295,6 +342,10 @@ can_do_image_to_image_copy(struct kk_image *src, uint32_t src_index,
     */
    if (src->vk.image_type == VK_IMAGE_TYPE_1D &&
        util_format_is_compressed(src_format))
+      return false;
+
+   if (copy_skips_nonresident_level(src, src_plane,
+                                    region->srcSubresource.mipLevel))
       return false;
 
    return src_format == dst_format && src_plane->layout.sample_count_sa ==
@@ -379,7 +430,7 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
       uint8_t dst_index =
          kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
 
-      if (can_do_image_to_image_copy(src, src_index, dst, dst_index))
+      if (can_do_image_to_image_copy(src, src_index, dst, dst_index, region))
          copy_image(cmd, src, src_index, dst, dst_index, region);
       else {
          struct kk_image_plane *src_plane = &src->planes[src_index];
@@ -408,7 +459,8 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
             kk_image_aspects_to_plane(src, region->srcSubresource.aspectMask);
          uint8_t dst_index =
             kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
-         if (!can_do_image_to_image_copy(src, src_index, dst, dst_index))
+         if (!can_do_image_to_image_copy(src, src_index, dst, dst_index,
+                                         region))
             buffer_offset =
                copy_through_buffer(cmd, src, src_index, dst, dst_index,
                                    buf.buffer, buffer_offset, region);
