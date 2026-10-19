@@ -379,6 +379,10 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
          /* Device-generated commands are processed by a compute kernel when
           * they are executed. */
          result |= MTL_STAGE_DISPATCH;
+      } else if (stage == VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT) {
+         /* Transform feedback is written by the geometry shader emulation and
+          * its counters are copied by compute kernels. */
+         result |= MTL_STAGE_DISPATCH;
       } else if (stage == VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT) {
          result |= MTL_STAGE_MESH;
       } else if (stage == VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT) {
