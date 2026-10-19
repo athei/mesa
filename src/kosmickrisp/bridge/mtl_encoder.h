@@ -49,6 +49,9 @@ void mtl_copy_from_buffer_to_buffer(mtl_compute_encoder *encoder,
                                     mtl_buffer *dst_buf, size_t dst_offset,
                                     size_t size);
 
+void mtl_fill_buffer(mtl_compute_encoder *encoder, mtl_buffer *buffer,
+                     size_t offset, size_t size, uint8_t value);
+
 void mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
                                      struct mtl_buffer_image_copy *data);
 

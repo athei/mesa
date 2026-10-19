@@ -211,6 +211,18 @@ kk_get_level_size_B(const struct kk_image_layout *layout, unsigned level)
    return layout->level_offsets_B[level + 1] - layout->level_offsets_B[level];
 }
 
+/* Whether another image on the same sparse memory has to read what is written
+ * through an image with these flags. Without the sparse flag, sparse images
+ * follow the rules for other images, where VK_IMAGE_CREATE_ALIAS_BIT asks for
+ * that. */
+static inline bool
+kk_image_flags_sparse_aliased(VkImageCreateFlags flags)
+{
+   return (flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+          (flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                    VK_IMAGE_CREATE_ALIAS_BIT));
+}
+
 bool kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
                                   VkImageUsageFlags usage, VkImageTiling tiling,
                                   VkImageCreateFlags flags,

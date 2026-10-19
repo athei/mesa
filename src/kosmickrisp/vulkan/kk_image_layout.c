@@ -113,6 +113,11 @@ kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
    if (flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)
       return false;
 
+   /* Two sparse textures on the same pages do not read each other's optimized
+    * contents, as seen on an M5 Max with macOS 27.3. */
+   if (kk_image_flags_sparse_aliased(flags))
+      return false;
+
    return true;
 }
 
