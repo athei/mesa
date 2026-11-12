@@ -450,7 +450,33 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    enum mtl_render_stages mtl_stage =
       kk_pipeline_stages_to_mtl_render_stage(stage);
 
+   mtl_counter_heap *heap = pool->ts.heap;
    uint32_t heap_index = query;
+   bool compute_write = false;
+   bool waits = stage != VK_PIPELINE_STAGE_2_NONE &&
+                stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+
+   /* A timestamp written in a render encoder waits only for the earlier
+    * draws of that encoder. Unless the timestamp waits for nothing, end the
+    * render encoder and write it from a compute encoder, which waits for
+    * `stage` of all earlier commands. The next draw restarts the render
+    * pass. */
+   if (cmd->metal.render && waits)
+      cs_get_compute(cmd);
+
+   if (!waits && cmd->ts_shared.heap) {
+      /* Timestamps at NONE and TOP_OF_PIPE wait for nothing, so one with no
+       * encoder started since the last of them shares that one's sample.
+       * Its encoder has ended and resolved it, and no encoder is open to
+       * resolve it at its end, so resolve it into these queries here. */
+      assert(cmd->metal.render == NULL && cmd->metal.compute == NULL);
+      for (uint32_t i = 0; i < count; i++) {
+         mtl_command_resolve_counter_heap(
+            cmd->metal.cmd_buf, cmd->ts_shared.heap, cmd->ts_shared.index, 1u,
+            kk_query_report_addr(dev, pool, query + i));
+      }
+      return;
+   }
 
    if (cmd->metal.render) {
       /* If we've already issued a timestamp write for a render stage, reuse it
@@ -459,7 +485,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       bool reused = false;
       util_dynarray_foreach(&cmd->ts_stage_map, struct kk_ts_stage_entry,
                             entry) {
-         if (entry->stage == mtl_stage && entry->heap == pool->ts.heap) {
+         if (entry->stage == mtl_stage && entry->heap == heap) {
             heap_index = entry->index;
             reused = true;
             break;
@@ -467,13 +493,12 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       }
 
       if (!reused) {
-         struct kk_ts_stage_entry entry = {.heap = pool->ts.heap,
+         struct kk_ts_stage_entry entry = {.heap = heap,
                                            .stage = mtl_stage,
                                            .index = query};
          util_dynarray_append(&cmd->ts_stage_map, entry);
 
-         mtl_render_write_timestamp(cmd->metal.render, mtl_stage, pool->ts.heap,
-                                    query);
+         mtl_render_write_timestamp(cmd->metal.render, mtl_stage, heap, query);
       }
    } else {
       /* compute encoder active or nothing active. If the latter, the write will
@@ -492,18 +517,30 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
                       kk_query_report_addr(dev, pool, query),
                       (uint32_t)LIBKK_QUERY_UNAVAILABLE);
 
-      mtl_compute_write_timestamp(cmd->metal.compute, pool->ts.heap, query);
+      mtl_compute_write_timestamp(cmd->metal.compute, heap, heap_index);
+      compute_write = true;
    }
 
    /* Resolve the Metal timestamp value to all multiview query indices so that
     * they all become available. */
    for (uint32_t i = 0; i < count; i++) {
       struct kk_ts_resolve resolve = {
-         .heap = pool->ts.heap,
+         .heap = heap,
          .index = heap_index,
          .dst_addr = kk_query_report_addr(dev, pool, query + i),
       };
       util_dynarray_append(&cmd->ts_resolves, resolve);
+   }
+
+   /* A compute encoder performs only the first few timestamp writes encoded
+    * in it (mtl_compute_write_timestamp), so each one ends its encoder, which
+    * also resolves it. */
+   if (compute_write) {
+      cs_end(cmd);
+      if (!waits) {
+         cmd->ts_shared.heap = heap;
+         cmd->ts_shared.index = heap_index;
+      }
    }
 }
 

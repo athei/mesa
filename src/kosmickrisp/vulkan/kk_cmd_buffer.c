@@ -58,6 +58,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->post_render_writes);
    util_dynarray_clear(&cmd->ts_resolves);
    util_dynarray_clear(&cmd->ts_stage_map);
+   cmd->ts_shared.heap = NULL;
 }
 
 /* Ends Metal command buffer recording and returns allocator to pool for reuse */
@@ -336,6 +337,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
 
    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
       cmd->metal.cmd_buf, state->render_pass_descriptor);
+   cmd->ts_shared.heap = NULL;
 
    kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
    kk_encoder_update_debug(cmd, cmd->metal.render);
@@ -397,6 +399,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 
    if (cmd->metal.compute == NULL) {
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+      cmd->ts_shared.heap = NULL;
       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
       kk_encoder_update_debug(cmd, cmd->metal.compute);
 
