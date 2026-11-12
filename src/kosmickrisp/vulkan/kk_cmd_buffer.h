@@ -260,6 +260,14 @@ struct kk_cmd_buffer {
    /* Timestamps already sampled by the current render encoder. (struct
     * kk_ts_stage_entry). */
    struct util_dynarray ts_stage_map;
+   /* The sample of the last timestamp at NONE or TOP_OF_PIPE that a compute
+    * encoder wrote, until the next encoder starts; heap is NULL otherwise.
+    * Timestamps at those stages until then share it (kk_CmdWriteTimestamp2).
+    */
+   struct {
+      mtl_counter_heap *heap;
+      uint32_t index;
+   } ts_shared;
    /* Deferred writes due to being mid render encoder */
    struct util_dynarray post_render_writes;
 

@@ -526,6 +526,16 @@ mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
       id<MTL4ComputeCommandEncoder> enc =
          (id<MTL4ComputeCommandEncoder>)encoder;
       id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
+      /* Metal's headers call the granularity a hint and document neither a
+       * limit on timestamp writes nor a need for a dispatch. Measured on an
+       * Apple M5 Max with macOS 27.2.1: at relaxed granularity, of the writes
+       * encoded after the first dispatch of a compute encoder the first 4 are
+       * performed, with one value, and a later one leaves its entry as it
+       * was, so the caller encodes a dispatch before each write and ends the
+       * encoder after it. Precise granularity performs every write, but a
+       * barrier that makes the encoder wait for a render encoder before it
+       * does not delay the sample: a timestamp after a render pass read a
+       * time before that render pass had run. */
       [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
                                 intoHeap:h
                                  atIndex:index];
