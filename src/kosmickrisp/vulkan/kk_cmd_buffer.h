@@ -351,6 +351,8 @@ struct kk_cmd_buffer {
     * into (uint32_t), held until it is reset or destroyed, when it can no
     * longer be pending. */
    struct util_dynarray ts_entries;
+   /* The indirect command buffers its draws use (struct kk_icb *) */
+   struct util_dynarray icbs;
    /* Deferred writes due to being mid render encoder */
    struct util_dynarray post_render_writes;
    struct util_dynarray post_render_stats;
@@ -433,6 +435,7 @@ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
 void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
 bool kk_cmd_has_pending_ts_resolves(const struct kk_cmd_buffer *cmd);
 void cs_end(struct kk_cmd_buffer *cmd);
+
 void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
                                         uint64_t addr);
 
