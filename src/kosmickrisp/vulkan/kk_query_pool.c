@@ -26,8 +26,14 @@ struct kk_query_report {
    uint64_t value;
 };
 
+/* Timestamp resolves are merged on the assumption that reports are one
+ * uint64_t each, back to back. */
+static_assert(sizeof(struct kk_query_report) == sizeof(uint64_t),
+              "query reports must be 64-bit");
+
 /* Timestamps are sampled into entries of Metal counter heaps and resolved
- * into the pool BO by the same Metal command buffer (end_encoder), so an entry
+ * into the pool BO by the same Metal command buffer
+ * (kk_cmd_flush_ts_resolves), so an entry
  * is only in use while a command buffer that samples into it can still
  * execute; the results are read from the BO. Metal gives a process at most
  * KK_TS_MAX_HEAPS counter heaps, so the heaps belong to the device rather
@@ -450,8 +456,10 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    /* A prior timestamp write may have a resolve still pending. Land it before
     * the reset zeroes the pool BO, otherwise the deferred resolve would clobber
     * the reset and leave the query spuriously available. */
-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
+   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve)) {
       cs_end(cmd);
+      kk_cmd_flush_ts_resolves(cmd);
+   }
 
    /* The Vulkan spec section on vkCmdResetQueryPool states:
     * This command defines an execution dependency between other query commands
@@ -589,8 +597,8 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    if (!waits && cmd->ts_shared.heap) {
       /* Timestamps at NONE and TOP_OF_PIPE wait for nothing, so one with no
        * encoder started since the last of them shares that one's sample.
-       * Its encoder has ended and resolved it, and no encoder is open to
-       * resolve it at its end, so resolve it into these queries here. */
+       * Its encoder has ended with the barrier a resolve waits for, so
+       * resolve it into these queries here. */
       assert(cmd->metal.render == NULL && cmd->metal.compute == NULL);
       for (uint32_t i = 0; i < count; i++) {
          mtl_command_resolve_counter_heap(
@@ -622,6 +630,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 
          mtl_render_write_timestamp(cmd->metal.render, mtl_stage, heap,
                                     heap_index);
+         cmd->ts_written = true;
       }
    } else if (kk_timestamp_entry_take(cmd, &heap, &heap_index)) {
       /* compute encoder active or nothing active. If the latter, the write will
@@ -650,6 +659,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          return;
 
       mtl_compute_write_timestamp(cmd->metal.compute, heap, heap_index);
+      cmd->ts_written = true;
       compute_write = true;
    }
 
@@ -673,8 +683,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    }
 
    /* A compute encoder performs only the first few timestamp writes encoded
-    * in it (mtl_compute_write_timestamp), so each one ends its encoder, which
-    * also resolves it. */
+    * in it (mtl_compute_write_timestamp), so each one ends its encoder. */
    if (compute_write) {
       cs_end(cmd);
       if (!waits) {
@@ -858,8 +867,10 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
    /* Timestamp results are resolved into the pool BO on a deferred command
     * buffer; make sure any pending resolve lands before this copy reads it.
     * This also gives VK_QUERY_RESULT_WAIT_BIT its meaning for timestamps. */
-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
+   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve)) {
       cs_end(cmd);
+      kk_cmd_flush_ts_resolves(cmd);
+   }
 
    enum mtl_stages after_stages = kk_query_stages(pool);
 
