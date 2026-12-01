@@ -419,10 +419,20 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 {
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
+      struct kk_device *dev = kk_cmd_buffer_device(cmd);
+      /* The next render encoder of the pass loads the attachments this one
+       * stores, through the same textures, which Device visibility covers.
+       * An active occlusion query accumulates into the visibility result
+       * buffer across the two encoders, and memory written through one
+       * sparse alias is read through another only with ResourceAlias. */
+      enum mtl_visibility_options visibility =
+         cmd->state.gfx.occlusion.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED ||
+               p_atomic_read(&dev->sparse_aliased)
+            ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
+            : MTL_VISIBILITY_OPTION_DEVICE;
       kk_apply_attachment_store_ops(cmd, true);
       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
-                               MTL_STAGE_FRAGMENT,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+                               MTL_STAGE_FRAGMENT, visibility);
       cs_end(cmd);
       kk_cmd_buffer_dirty_all_gfx(cmd);
       cmd->state.gfx.need_to_start_render_pass = true;
