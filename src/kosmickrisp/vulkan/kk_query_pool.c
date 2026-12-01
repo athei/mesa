@@ -456,7 +456,7 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    /* A prior timestamp write may have a resolve still pending. Land it before
     * the reset zeroes the pool BO, otherwise the deferred resolve would clobber
     * the reset and leave the query spuriously available. */
-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve)) {
+   if (kk_cmd_has_pending_ts_resolves(cmd)) {
       cs_end(cmd);
       kk_cmd_flush_ts_resolves(cmd);
    }
@@ -597,13 +597,25 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    if (!waits && cmd->ts_shared.heap) {
       /* Timestamps at NONE and TOP_OF_PIPE wait for nothing, so one with no
        * encoder started since the last of them shares that one's sample.
-       * Its encoder has ended with the barrier a resolve waits for, so
-       * resolve it into these queries here. */
+       * The report right after the run's last takes the value of the run's
+       * first when the run ends (kk_ts_run_end); any other resolves the
+       * sample like the timestamp that took it. */
       assert(cmd->metal.render == NULL && cmd->metal.compute == NULL);
+      uint64_t addr = kk_query_report_addr(dev, pool, query);
+      if (count == 1u && cmd->ts_shared.consecutive &&
+          addr == cmd->ts_shared.first_addr +
+                     cmd->ts_shared.count * sizeof(uint64_t)) {
+         cmd->ts_shared.count++;
+         return;
+      }
+      cmd->ts_shared.consecutive = false;
       for (uint32_t i = 0; i < count; i++) {
-         mtl_command_resolve_counter_heap(
-            cmd->metal.cmd_buf, cmd->ts_shared.heap, cmd->ts_shared.index, 1u,
-            kk_query_report_addr(dev, pool, query + i));
+         struct kk_ts_resolve resolve = {
+            .heap = cmd->ts_shared.heap,
+            .index = cmd->ts_shared.index,
+            .dst_addr = kk_query_report_addr(dev, pool, query + i),
+         };
+         util_dynarray_append(&cmd->ts_resolves, resolve);
       }
       return;
    }
@@ -689,6 +701,9 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       if (!waits) {
          cmd->ts_shared.heap = heap;
          cmd->ts_shared.index = heap_index;
+         cmd->ts_shared.first_addr = kk_query_report_addr(dev, pool, query);
+         cmd->ts_shared.count = 1u;
+         cmd->ts_shared.consecutive = count == 1u;
       }
    }
 }
@@ -867,7 +882,7 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
    /* Timestamp results are resolved into the pool BO on a deferred command
     * buffer; make sure any pending resolve lands before this copy reads it.
     * This also gives VK_QUERY_RESULT_WAIT_BIT its meaning for timestamps. */
-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve)) {
+   if (kk_cmd_has_pending_ts_resolves(cmd)) {
       cs_end(cmd);
       kk_cmd_flush_ts_resolves(cmd);
    }

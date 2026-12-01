@@ -60,6 +60,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->large_bos);
    util_dynarray_clear(&cmd->post_render_writes);
    util_dynarray_clear(&cmd->ts_resolves);
+   util_dynarray_clear(&cmd->ts_fills);
    util_dynarray_clear(&cmd->ts_stage_map);
    cmd->ts_shared.heap = NULL;
    cmd->ts_written = false;
@@ -138,6 +139,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->ts_resolves);
+   util_dynarray_fini(&cmd->ts_fills);
    util_dynarray_fini(&cmd->ts_stage_map);
    util_dynarray_fini(&cmd->ts_entries);
 
@@ -170,6 +172,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
       goto alloc_fail;
 
    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
+   cmd->ts_fills = UTIL_DYNARRAY_INIT;
    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
    cmd->ts_entries = UTIL_DYNARRAY_INIT;
    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
@@ -336,6 +339,24 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
    cmd->barrier.pending.after = 0u;
 }
 
+/* Ends the run of timestamps that share a sample (kk_CmdWriteTimestamp2):
+ * the encoder that starts may do work that the next timestamp has to come
+ * after. The reports after the first of the run take its value when the
+ * timestamps are flushed (kk_cmd_flush_ts_resolves). */
+static void
+kk_ts_run_end(struct kk_cmd_buffer *cmd)
+{
+   if (cmd->ts_shared.heap && cmd->ts_shared.count > 1u) {
+      struct kk_ts_fill fill = {
+         .src_addr = cmd->ts_shared.first_addr,
+         .dst_addr = cmd->ts_shared.first_addr + sizeof(uint64_t),
+         .count = cmd->ts_shared.count - 1u,
+      };
+      util_dynarray_append(&cmd->ts_fills, fill);
+   }
+   cmd->ts_shared.heap = NULL;
+}
+
 void
 cs_start_render(struct kk_cmd_buffer *cmd)
 {
@@ -348,7 +369,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
 
    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
       cmd->metal.cmd_buf, state->render_pass_descriptor);
-   cmd->ts_shared.heap = NULL;
+   kk_ts_run_end(cmd);
 
    kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
    kk_encoder_update_debug(cmd, cmd->metal.render);
@@ -410,7 +431,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 
    if (cmd->metal.compute == NULL) {
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
-      cmd->ts_shared.heap = NULL;
+      kk_ts_run_end(cmd);
       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
       kk_encoder_update_debug(cmd, cmd->metal.compute);
 
@@ -470,13 +491,16 @@ kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd)
 {
    assert(!cmd->metal.render && !cmd->metal.compute);
 
+   kk_ts_run_end(cmd);
+
    const unsigned count =
       util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve);
-   if (!count)
+   if (!count && !util_dynarray_num_elements(&cmd->ts_fills, struct kk_ts_fill))
       return;
 
    struct kk_ts_resolve *r = cmd->ts_resolves.data;
-   qsort(r, count, sizeof(*r), kk_ts_resolve_compare);
+   if (count)
+      qsort(r, count, sizeof(*r), kk_ts_resolve_compare);
 
    /* A run of consecutive heap entries can be merged only if their reports are
     * contiguous too. Both a timestamp heap entry and a query report are one
@@ -494,6 +518,28 @@ kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd)
    }
 
    util_dynarray_clear(&cmd->ts_resolves);
+
+   /* The first report of each run of timestamps that share a sample holds
+    * it now. One dispatch per run copies it into the others, after the
+    * resolves; the readers wait for MTL_STAGE_DISPATCH (kk_query_stages). */
+   if (!util_dynarray_num_elements(&cmd->ts_fills, struct kk_ts_fill))
+      return;
+
+   kk_cmd_barrier(cmd, MTL_STAGE_BLIT, MTL_STAGE_DISPATCH);
+   util_dynarray_foreach(&cmd->ts_fills, struct kk_ts_fill, f) {
+      libkk_fill_u64(cmd, kk_grid_1d(f->count), false, f->dst_addr,
+                     f->src_addr);
+   }
+   util_dynarray_clear(&cmd->ts_fills);
+   cs_end(cmd);
+}
+
+bool
+kk_cmd_has_pending_ts_resolves(const struct kk_cmd_buffer *cmd)
+{
+   return util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) ||
+          util_dynarray_num_elements(&cmd->ts_fills, struct kk_ts_fill) ||
+          (cmd->ts_shared.heap && cmd->ts_shared.count > 1u);
 }
 
 void
