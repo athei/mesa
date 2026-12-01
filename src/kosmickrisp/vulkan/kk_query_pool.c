@@ -20,6 +20,7 @@
 #include "kk_query_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
 struct kk_query_report {
    uint64_t value;
@@ -470,7 +471,14 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
        * create a new compute encoder.  The timestamp write needs compute work
        * in the encoder to trigger it.  Rewrite the low half of the sentinel the
        * report already holds, which leaves the query unavailable until the
-       * resolve lands. */
+       * resolve lands. The write and the timestamp after it wait for `stage`
+       * of the earlier commands. */
+      enum mtl_stages stages = vk_pipeline_stages_to_mtl_stages(
+         stage, true, dev->vk.enabled_features.conditionalRendering);
+      stages |=
+         kk_cmd_add_chained_barrier_stages(cmd, stages, MTL_STAGE_DISPATCH);
+      kk_cmd_barrier(cmd, stages, MTL_STAGE_DISPATCH);
+
       libkk_write_u32(cmd, kk_grid_1d(1), true,
                       kk_query_report_addr(dev, pool, query),
                       (uint32_t)LIBKK_QUERY_UNAVAILABLE);
@@ -523,7 +531,14 @@ kk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
     * ...
     * Queries used with multiview rendering must not span subpasses, i.e.
     * they must begin and end in the same subpass.
+    *
+    * Inside a render pass, the writes wait for the render encoder when it
+    * ends (flush_post_render_writes). Outside one, they wait for the stages
+    * that write the query's results here.
     */
+   if (cmd->metal.render == NULL)
+      kk_cmd_barrier(cmd, kk_query_stages(pool), MTL_STAGE_DISPATCH);
+
    uint64_t addr = kk_query_available_addr(pool, query);
    uint32_t count = kk_mv_query_count(cmd);
    for (uint32_t i = 0; i < count; i++) {
