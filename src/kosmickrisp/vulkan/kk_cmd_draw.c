@@ -1105,13 +1105,13 @@ kk_heap(struct kk_cmd_buffer *cmd)
       struct mtl_compute_encoder *enc = cs_get_compute(cmd);
       mtl_barrier_after_queue_stages(enc, MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX,
                                      MTL_STAGE_DISPATCH,
-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+                                     MTL_VISIBILITY_OPTION_DEVICE);
 
       enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
       if (used_stages & MTL_STAGE_DISPATCH)
          mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
                                           MTL_STAGE_DISPATCH,
-                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+                                          MTL_VISIBILITY_OPTION_DEVICE);
 
       uint64_t addr = dev->heap->gpu;
 
@@ -1123,12 +1123,12 @@ kk_heap(struct kk_cmd_buffer *cmd)
 
       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
                                        MTL_STAGE_DISPATCH,
-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+                                       MTL_VISIBILITY_OPTION_DEVICE);
 
       /* Ensure heap is set to 0 before we allocate anything. */
       mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
                                MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+                               MTL_VISIBILITY_OPTION_DEVICE);
 
       cmd->uses_heap = true;
    }
@@ -1686,7 +1686,7 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
        * stage. */
       mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
                                        MTL_STAGE_DISPATCH,
-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+                                       MTL_VISIBILITY_OPTION_DEVICE);
    }
 
    data->indirect_command.addr = patched.gpu;
@@ -2512,11 +2512,11 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
       struct mtl_compute_encoder *enc = cs_get_compute(cmd);
       mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
                                MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+                               MTL_VISIBILITY_OPTION_DEVICE);
       /* There might be more compute work because of tess or geometry shaders. */
       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
                                        MTL_STAGE_DISPATCH,
-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+                                       MTL_VISIBILITY_OPTION_DEVICE);
    }
 
    /* Patch lists do not restart, so only a GS fed by the input assembly needs
