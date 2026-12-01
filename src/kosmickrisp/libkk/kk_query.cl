@@ -68,6 +68,14 @@ libkk_copy_u32(global uint32_t *dst, global uint32_t *src)
    *dst = *src;
 }
 
+/* Copies *src into consecutive 64-bit words from dst on, one per thread: the
+ * reports of timestamps that share one sample. */
+KERNEL(1)
+libkk_fill_u64(global uint64_t *dst, global uint64_t *src)
+{
+   dst[cl_global_id.x] = *src;
+}
+
 KERNEL(1)
 libkk_copy_queries(global uint32_t *availability, global uint64_t *results,
                    global uint16_t *oq_index, uint64_t dst_addr,
