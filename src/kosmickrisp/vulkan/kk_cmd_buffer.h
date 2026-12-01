@@ -241,6 +241,14 @@ struct kk_ts_resolve {
    uint64_t dst_addr;
 };
 
+/* `count` consecutive reports from dst_addr on that take the value of the
+ * report at src_addr once the resolves are done (kk_cmd_flush_ts_resolves). */
+struct kk_ts_fill {
+   uint64_t src_addr;
+   uint64_t dst_addr;
+   uint32_t count;
+};
+
 struct kk_ts_stage_entry {
    mtl_counter_heap *heap;
    enum mtl_render_stages stage;
@@ -256,8 +264,10 @@ struct kk_cmd_buffer {
       mtl_render_encoder *render;
       mtl_compute_encoder *compute;
    } metal;
-   /* Pending timestamp resolves (struct kk_ts_resolve). */
+   /* Pending timestamp resolves (struct kk_ts_resolve) and fills (struct
+    * kk_ts_fill). */
    struct util_dynarray ts_resolves;
+   struct util_dynarray ts_fills;
    /* The open encoder wrote a timestamp, so it ends with a barrier to the
     * resolves (end_encoder). */
    bool ts_written;
@@ -266,11 +276,16 @@ struct kk_cmd_buffer {
    struct util_dynarray ts_stage_map;
    /* The sample of the last timestamp at NONE or TOP_OF_PIPE that a compute
     * encoder wrote, until the next encoder starts; heap is NULL otherwise.
-    * Timestamps at those stages until then share it (kk_CmdWriteTimestamp2).
+    * Timestamps at those stages until then share it (kk_CmdWriteTimestamp2):
+    * `count` of them have consecutive reports from first_addr on while
+    * `consecutive` holds, and the others resolve the sample themselves.
     */
    struct {
       mtl_counter_heap *heap;
       uint32_t index;
+      uint64_t first_addr;
+      uint32_t count;
+      bool consecutive;
    } ts_shared;
    /* The device's timestamp counter-heap entries this command buffer samples
     * into (uint32_t), held until it is reset or destroyed, when it can no
@@ -354,6 +369,7 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
 mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
 void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
+bool kk_cmd_has_pending_ts_resolves(const struct kk_cmd_buffer *cmd);
 void cs_end(struct kk_cmd_buffer *cmd);
 void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
                                         uint64_t addr);
