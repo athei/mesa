@@ -451,10 +451,11 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    /* Resolving the counter heap is part of MTL_STAGE_BLIT, and the resolves
-    * of the timestamps this encoder wrote come after it. */
+    * of the timestamps this encoder wrote come after it. They read the
+    * counter heap and write the query pool BO, both the driver's own. */
    if (cmd->ts_written)
       mtl_barrier_after_stages(encoder, kk_enabled_stages(dev), MTL_STAGE_BLIT,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+                               MTL_VISIBILITY_OPTION_DEVICE);
    cmd->ts_written = false;
 
    mtl_end_encoding(encoder);
