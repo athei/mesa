@@ -3207,12 +3207,7 @@ tc_buffer_unmap(struct pipe_context *_pipe, struct pipe_transfer *transfer)
    struct threaded_transfer *ttrans = threaded_transfer(transfer);
    struct threaded_resource *tres = threaded_resource(transfer->resource);
 
-   if (ttrans->cpu_storage_mapped &&
-       tres->b.clientptr_heap &&
-       !(ttrans->b.usage & PIPE_MAP_CLIENT_POINTER)) { /* subdata path */
-      tc_transfer_unmap_clientptr_range(_pipe, transfer);
-   }
-   assert(ttrans->clientptr_refcnt == 0);
+   assert(ttrans->cpu_storage_mapped || ttrans->clientptr_refcnt == 0);
 
    /* PIPE_MAP_THREAD_SAFE is only valid with UNSYNCHRONIZED. It can be
     * called from any thread and bypasses all multithreaded queues.
@@ -3264,6 +3259,17 @@ tc_buffer_unmap(struct pipe_context *_pipe, struct pipe_transfer *transfer)
             warned_once = true;
          }
       }
+
+      /* Keep the client pointer range of the subdata path mapped until the
+       * CPU storage is uploaded: clientptr_reclaim from another context
+       * sharing the heap moves the CPU storage out of the range as soon as
+       * cpu_storage_map_count drops.
+       */
+      if (tres->b.clientptr_heap &&
+          !(ttrans->b.usage & PIPE_MAP_CLIENT_POINTER)) { /* subdata path */
+         tc_transfer_unmap_clientptr_range(_pipe, transfer);
+      }
+      assert(ttrans->clientptr_refcnt == 0);
 
       tc_drop_resource_reference(ttrans->staging);
       slab_free(&tc->pool_transfers, ttrans);
