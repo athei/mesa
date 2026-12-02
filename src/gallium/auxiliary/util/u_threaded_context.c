@@ -2940,13 +2940,14 @@ tc_buffer_map(struct pipe_context *_pipe,
 
          map = (uint8_t*)tres->cpu_storage + box->x;
 
-         if (usage & PIPE_MAP_CLIENT_POINTER) {
+         if (usage & PIPE_MAP_CLIENT_POINTER)
             map = PIPE_TRANSFER_CLIENT_POINTER;
-         } else if (clientptr_heap) { /* for subdata */
-            ttrans->clientptr_refcnt = 1;
-            ttrans->clientptr = map;
+
+         /* Every CPU storage transfer keeps the storage in its client pointer
+          * range until tc_buffer_unmap has uploaded it.
+          */
+         if (clientptr_heap)
             tres->cpu_storage_map_count++;
-         }
       }
 
       if (clientptr_heap)
@@ -3198,20 +3199,12 @@ tc_call_buffer_unmap(struct pipe_context *pipe, void *call, struct tc_batch *bat
 }
 
 static void
-tc_transfer_unmap_clientptr_range(struct pipe_context *_pipe, struct pipe_transfer *transfer);
-
-static void
 tc_buffer_unmap(struct pipe_context *_pipe, struct pipe_transfer *transfer)
 {
    struct threaded_context *tc = threaded_context(_pipe);
    struct threaded_transfer *ttrans = threaded_transfer(transfer);
    struct threaded_resource *tres = threaded_resource(transfer->resource);
 
-   if (ttrans->cpu_storage_mapped &&
-       tres->b.clientptr_heap &&
-       !(ttrans->b.usage & PIPE_MAP_CLIENT_POINTER)) { /* subdata path */
-      tc_transfer_unmap_clientptr_range(_pipe, transfer);
-   }
    assert(ttrans->clientptr_refcnt == 0);
 
    /* PIPE_MAP_THREAD_SAFE is only valid with UNSYNCHRONIZED. It can be
@@ -3263,6 +3256,17 @@ tc_buffer_unmap(struct pipe_context *_pipe, struct pipe_transfer *transfer)
             fprintf(stderr, "Use tc_max_cpu_storage_size=0 to disable it and report this issue to Mesa.\n");
             warned_once = true;
          }
+      }
+
+      /* Release the CPU storage only after the upload: clientptr_reclaim
+       * from any context sharing the heap moves the CPU storage out of its
+       * client pointer range as soon as cpu_storage_map_count drops to 0.
+       */
+      if (tres->b.clientptr_heap) {
+         simple_mtx_lock(&tres->cpu_storage_lock);
+         assert(tres->cpu_storage_map_count > 0);
+         tres->cpu_storage_map_count--;
+         simple_mtx_unlock(&tres->cpu_storage_lock);
       }
 
       tc_drop_resource_reference(ttrans->staging);
@@ -3477,6 +3481,8 @@ tc_transfer_map_clientptr_range(struct pipe_context *_pipe, struct pipe_transfer
          simple_mtx_lock(&tres->cpu_storage_lock);
 
          assert(tres->cpu_storage);
+         /* counted by tc_buffer_map until tc_buffer_unmap */
+         assert(tres->cpu_storage_map_count > 0);
 
          if (!tres->clientptr_storage) {
             uint64_t page_size;
@@ -3502,8 +3508,6 @@ tc_transfer_map_clientptr_range(struct pipe_context *_pipe, struct pipe_transfer
 
             tres->clientptr_storage = new_storage;
             tres->cpu_storage = new_storage->b.start;
-
-            tres->cpu_storage_map_count++;
          }
 
          ttrans->clientptr = (uint8_t*)tres->cpu_storage + ttrans->b.box.x;
@@ -3557,14 +3561,9 @@ tc_transfer_unmap_clientptr_range(struct pipe_context *_pipe, struct pipe_transf
    assert(ttrans->clientptr_refcnt);
    if (!(--ttrans->clientptr_refcnt)) {
 
+      /* tc_buffer_unmap releases the CPU storage after its upload */
       if (ttrans->cpu_storage_mapped) {
-         struct threaded_resource *tres = threaded_resource(transfer->resource);
-
-         simple_mtx_lock(&tres->cpu_storage_lock);
-         tres->cpu_storage_map_count--;
          ttrans->clientptr = NULL;
-         simple_mtx_unlock(&tres->cpu_storage_lock);
-
          return;
       }
 
