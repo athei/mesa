@@ -3216,8 +3216,12 @@ tc_buffer_unmap(struct pipe_context *_pipe, struct pipe_transfer *transfer)
 
    /* PIPE_MAP_THREAD_SAFE is only valid with UNSYNCHRONIZED. It can be
     * called from any thread and bypasses all multithreaded queues.
+    *
+    * A transfer of the CPU storage belongs to the threaded context, not to
+    * the driver, even when tc_buffer_subdata mapped it THREAD_SAFE for a
+    * resource in a client pointer heap, so it is unmapped below.
     */
-   if (transfer->usage & PIPE_MAP_THREAD_SAFE) {
+   if (transfer->usage & PIPE_MAP_THREAD_SAFE && !ttrans->cpu_storage_mapped) {
       assert(transfer->usage & PIPE_MAP_UNSYNCHRONIZED);
       assert(!(transfer->usage & (PIPE_MAP_FLUSH_EXPLICIT |
                                   PIPE_MAP_DISCARD_RANGE)));
