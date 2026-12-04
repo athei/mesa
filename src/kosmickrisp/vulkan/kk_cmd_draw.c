@@ -561,16 +561,19 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rendering_state *render = &cmd->state.gfx.render;
    bool need_meta_resolve = false;
+   bool need_renderpass_resolve = false;
 
    /* Translate render state back to VK for meta */
    VkRenderingAttachmentInfo vk_color_att[KK_MAX_RTS];
    VkRenderingAttachmentFlagsInfoKHR vk_color_att_flags[KK_MAX_RTS];
    for (uint32_t i = 0; i < render->color_att_count; i++) {
+      bool renderpass_resolve = kk_attachment_do_renderpass_resolve(
+         &render->color_att[i], render->rendering_to_whole_framebuffer,
+         VK_IMAGE_ASPECT_COLOR_BIT);
       bool attachment_meta_resolve =
          render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE &&
-         !kk_attachment_do_renderpass_resolve(
-            &render->color_att[i], render->rendering_to_whole_framebuffer,
-            VK_IMAGE_ASPECT_COLOR_BIT);
+         !renderpass_resolve;
+      need_renderpass_resolve |= renderpass_resolve;
       need_meta_resolve |= attachment_meta_resolve;
 
       vk_color_att_flags[i] = (VkRenderingAttachmentFlagsInfoKHR){
@@ -593,11 +596,13 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       };
    }
 
+   bool depth_renderpass_resolve = kk_attachment_do_renderpass_resolve(
+      &render->depth_att, render->rendering_to_whole_framebuffer,
+      VK_IMAGE_ASPECT_DEPTH_BIT);
    bool depth_meta_resolve =
       render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE &&
-      !kk_attachment_do_renderpass_resolve(
-         &render->depth_att, render->rendering_to_whole_framebuffer,
-         VK_IMAGE_ASPECT_DEPTH_BIT);
+      !depth_renderpass_resolve;
+   need_renderpass_resolve |= depth_renderpass_resolve;
    need_meta_resolve |= depth_meta_resolve;
 
    const VkRenderingAttachmentFlagsInfoKHR vk_depth_att_flags = {
@@ -618,11 +623,13 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
    };
 
+   bool stencil_renderpass_resolve = kk_attachment_do_renderpass_resolve(
+      &render->stencil_att, render->rendering_to_whole_framebuffer,
+      VK_IMAGE_ASPECT_STENCIL_BIT);
    bool stencil_meta_resolve =
       render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE &&
-      !kk_attachment_do_renderpass_resolve(
-         &render->stencil_att, render->rendering_to_whole_framebuffer,
-         VK_IMAGE_ASPECT_STENCIL_BIT);
+      !stencil_renderpass_resolve;
+   need_renderpass_resolve |= stencil_renderpass_resolve;
    need_meta_resolve |= stencil_meta_resolve;
 
    const VkRenderingAttachmentFlagsInfoKHR vk_stencil_att_flags = {
@@ -653,6 +660,15 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       .pDepthAttachment = &vk_depth_att,
       .pStencilAttachment = &vk_stencil_att,
    };
+
+   /* A split stores the attachments without resolving them. When other work
+    * ended the last render encoder of the pass, one more loads and resolves
+    * them. */
+   if (need_renderpass_resolve && !cmd->metal.render &&
+       cmd->state.gfx.need_to_start_render_pass) {
+      cmd->state.gfx.need_to_start_render_pass = false;
+      cs_start_render(cmd);
+   }
 
    kk_apply_attachment_store_ops(cmd, false);
 

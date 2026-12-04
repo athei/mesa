@@ -527,7 +527,9 @@ uint64_t kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 void kk_cmd_buffer_flush_push_descriptors(struct kk_cmd_buffer *cmd,
                                           struct kk_descriptor_state *desc);
 
-void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store);
+/* split: the render encoder ends before the end of the pass, so every
+ * attachment is stored and none resolved. */
+void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool split);
 
 bool kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
                                          bool rendering_to_whole_framebuffer,
