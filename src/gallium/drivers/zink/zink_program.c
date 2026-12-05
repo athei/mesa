@@ -2792,7 +2792,8 @@ gfx_draw_variant_job(void *data, void *gdata, int thread_index)
       }
       prog->draw_variant_objs[stage] = zm->obj;
    }
-   if (prog->libs && !screen->info.have_EXT_shader_object) {
+   /* only the graphics pipeline library path uses the library; without it the draw compiles the pipeline from the modules */
+   if (prog->libs && screen->info.have_EXT_graphics_pipeline_library && !screen->info.have_EXT_shader_object) {
       simple_mtx_lock(&prog->libs->lock);
       create_pipeline_lib(screen, prog, &state, prog->draw_variant_objs);
       simple_mtx_unlock(&prog->libs->lock);
