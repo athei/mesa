@@ -153,9 +153,12 @@ struct kk_pipeline_handles {
    };
 };
 
+/* The MSL text of a shader, NUL included: zlib-compressed when
+ * uncompressed_size is not 0, else as it is */
 struct msl_compile_data {
    char *code;
-   char *entrypoint_name;
+   uint32_t code_size;
+   uint32_t uncompressed_size;
 };
 
 struct kk_shader {
