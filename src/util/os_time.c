@@ -56,9 +56,18 @@
 int64_t
 os_time_get_nano(void)
 {
+#if DETECT_OS_APPLE
+   /* CLOCK_MONOTONIC counts in microseconds here. CLOCK_MONOTONIC_RAW
+    * counts in timebase ticks and, like it, while asleep. The two read
+    * seconds apart, so u_cnd_monotonic_timedwait reads this function, not
+    * TIME_MONOTONIC.
+    */
+   return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+#else
    struct timespec ts;
    timespec_get(&ts, TIME_MONOTONIC);
    return ts.tv_nsec + ts.tv_sec*INT64_C(1000000000);
+#endif
 }
 
 void
