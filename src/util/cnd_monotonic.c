@@ -126,8 +126,9 @@ u_cnd_monotonic_timedwait(struct u_cnd_monotonic *cond, mtx_t *mtx,
 #else
 #ifdef __APPLE__
    // Convert to a relative wait as we can't use CLOCK_MONOTONIC deadlines on macOS.
+   // The deadline is in os_time_get_nano() time, which is not CLOCK_MONOTONIC there.
    struct timespec now_time;
-   timespec_get(&now_time, TIME_MONOTONIC);
+   timespec_from_nsec(&now_time, os_time_get_nano());
    struct timespec rel_time;
    timespec_sub_saturate(&rel_time, abs_time, &now_time);
    int rt = pthread_cond_timedwait_relative_np(&cond->cond, mtx, &rel_time);
