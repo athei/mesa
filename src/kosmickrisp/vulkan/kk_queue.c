@@ -557,6 +557,7 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
          container_of(signal->sync, struct kk_sync_timeline, base);
       mtl_signal_event(queue->mtl_handle, sync->mtl_handle,
                        signal->signal_value);
+      kk_sync_timeline_set_pending(sync, signal->signal_value);
    }
 
    return VK_SUCCESS;
