@@ -1113,7 +1113,7 @@ vk_queue_submit(struct vk_queue *queue,
    }
 
    switch (queue->submit.mode) {
-   case VK_QUEUE_SUBMIT_MODE_IMMEDIATE:
+   case VK_QUEUE_SUBMIT_MODE_IMMEDIATE: {
       /* If threaded submit is possible on this device, we need to ensure that
        * binary semaphore payloads get reset so that any other threads can
        * properly wait on them for dependency checking.  Because we don't
@@ -1130,10 +1130,6 @@ vk_queue_submit(struct vk_queue *queue,
             goto fail;
       }
 
-      result = vk_queue_submit_final(queue, submit);
-      if (unlikely(result != VK_SUCCESS))
-         goto fail;
-
       /* If threaded submit is possible on this device, we need to ensure that
        * binary semaphore payloads get reset so that any other threads can
        * properly wait on them for dependency checking.  Because we don't
@@ -1144,7 +1140,14 @@ vk_queue_submit(struct vk_queue *queue,
        * been both reset and signaled by queue_submit_final().  A reset in
        * this case would be wrong because it would throw away our signal
        * operation.  If we don't signal the vk_sync, then we need to reset it.
+       *
+       * Pick them before vk_queue_submit_final(): it unwraps the waits and
+       * signals, a vk_sync_binary into its timeline, which the check for
+       * VK_SYNC_IS_TIMELINE would then skip, leaving the semaphore signaled
+       * for the next VK_SYNC_WAIT_PENDING check.
        */
+      STACK_ARRAY(struct vk_sync *, resets, submit->wait_count);
+      uint32_t reset_count = 0;
       if (vk_device_supports_threaded_submit(device) &&
           submit->_has_binary_permanent_semaphore_wait) {
          for (uint32_t i = 0; i < submit->wait_count; i++) {
@@ -1160,17 +1163,21 @@ vk_queue_submit(struct vk_queue *queue,
                }
             }
 
-            if (!was_signaled) {
-               result = vk_sync_reset(queue->base.device,
-                                      submit->waits[i].sync);
-               if (unlikely(result != VK_SUCCESS))
-                  goto fail;
-            }
+            if (!was_signaled)
+               resets[reset_count++] = submit->waits[i].sync;
          }
       }
 
+      result = vk_queue_submit_final(queue, submit);
+      for (uint32_t i = 0; i < reset_count && result == VK_SUCCESS; i++)
+         result = vk_sync_reset(queue->base.device, resets[i]);
+      STACK_ARRAY_FINISH(resets);
+      if (unlikely(result != VK_SUCCESS))
+         goto fail;
+
       vk_queue_submit_destroy(queue, submit);
       return result;
+   }
 
    case VK_QUEUE_SUBMIT_MODE_DEFERRED:
       vk_queue_push_submit(queue, submit);
