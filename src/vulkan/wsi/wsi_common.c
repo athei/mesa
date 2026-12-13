@@ -2935,6 +2935,22 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                             1, &swapchain->fences[image_index], true, ~0ull);
       }
 
+      /* A queue with a submit thread can still hold the submission above,
+       * and a backend can present before the GPU work ends: Metal's present
+       * must follow the command buffer that signals the drawable. Wait until
+       * the driver has the submission that signals the image's fence.
+       */
+      struct vk_queue *fence_queue =
+         swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT && swapchain->blit.queue ?
+         swapchain->blit.queue : queue;
+      if (fence_queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
+         VK_FROM_HANDLE(vk_fence, fence, swapchain->fences[image_index]);
+         results[i] = vk_sync_wait(dev, vk_fence_get_active_sync(fence), 0,
+                                   VK_SYNC_WAIT_PENDING, UINT64_MAX);
+         if (results[i] != VK_SUCCESS)
+            continue;
+      }
+
       const VkPresentRegionKHR *region = NULL;
       if (regions && regions->pRegions)
          region = &regions->pRegions[i];
