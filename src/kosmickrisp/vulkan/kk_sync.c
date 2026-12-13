@@ -10,6 +10,19 @@
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
+#include "vk_sync_binary.h"
+
+void
+kk_sync_timeline_set_pending(struct kk_sync_timeline *timeline, uint64_t value)
+{
+   mtx_lock(&timeline->pending_mutex);
+   if (value > timeline->pending_value) {
+      timeline->pending_value = value;
+      u_cnd_monotonic_broadcast(&timeline->pending_cond);
+   }
+   mtx_unlock(&timeline->pending_mutex);
+}
+
 static VkResult
 kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
                  uint64_t initial_value)
@@ -17,9 +30,18 @@ kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
    struct kk_sync_timeline *timeline =
       container_of(sync, struct kk_sync_timeline, base);
 
+   if (mtx_init(&timeline->pending_mutex, mtx_plain) != thrd_success)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (u_cnd_monotonic_init(&timeline->pending_cond) != thrd_success) {
+      mtx_destroy(&timeline->pending_mutex);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    struct kk_device *dev = container_of(device, struct kk_device, vk);
    timeline->mtl_handle = mtl_new_shared_event(dev->mtl_handle);
    mtl_shared_event_set_signaled_value(timeline->mtl_handle, initial_value);
+   timeline->pending_value = initial_value;
 
    return VK_SUCCESS;
 }
@@ -30,6 +52,8 @@ kk_timeline_finish(struct vk_device *device, struct vk_sync *sync)
    struct kk_sync_timeline *timeline =
       container_of(sync, struct kk_sync_timeline, base);
    mtl_release(timeline->mtl_handle);
+   u_cnd_monotonic_destroy(&timeline->pending_cond);
+   mtx_destroy(&timeline->pending_mutex);
 }
 
 static VkResult
@@ -39,6 +63,7 @@ kk_timeline_signal(struct vk_device *device, struct vk_sync *sync,
    struct kk_sync_timeline *timeline =
       container_of(sync, struct kk_sync_timeline, base);
    mtl_shared_event_set_signaled_value(timeline->mtl_handle, value);
+   kk_sync_timeline_set_pending(timeline, value);
    return VK_SUCCESS;
 }
 
@@ -53,12 +78,51 @@ kk_timeline_get_value(struct vk_device *device, struct vk_sync *sync,
 }
 
 static VkResult
+kk_timeline_wait_pending(struct vk_device *device,
+                         struct kk_sync_timeline *timeline,
+                         uint64_t wait_value, uint64_t abs_timeout_ns)
+{
+   /* Wake up now and then so that a lost device ends the wait. */
+   const uint64_t slice_ns = 100000000ull;
+   VkResult result = VK_SUCCESS;
+
+   mtx_lock(&timeline->pending_mutex);
+   while (timeline->pending_value < wait_value) {
+      if (vk_device_is_lost(device)) {
+         result = VK_ERROR_DEVICE_LOST;
+         break;
+      }
+
+      const uint64_t now = os_time_get_nano();
+      if (now >= abs_timeout_ns) {
+         result = VK_TIMEOUT;
+         break;
+      }
+
+      const uint64_t deadline = MIN2(abs_timeout_ns, now + slice_ns);
+      const struct timespec ts = {
+         .tv_sec = deadline / 1000000000ull,
+         .tv_nsec = deadline % 1000000000ull,
+      };
+      u_cnd_monotonic_timedwait(&timeline->pending_cond,
+                                &timeline->pending_mutex, &ts);
+   }
+   mtx_unlock(&timeline->pending_mutex);
+
+   return result;
+}
+
+static VkResult
 kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
                  uint64_t wait_value, enum vk_sync_wait_flags wait_flags,
                  uint64_t abs_timeout_ns)
 {
    struct kk_sync_timeline *timeline =
       container_of(sync, struct kk_sync_timeline, base);
+
+   if (wait_flags & VK_SYNC_WAIT_PENDING)
+      return kk_timeline_wait_pending(device, timeline, wait_value,
+                                      abs_timeout_ns);
 
    /* abs_timeout_ns is the point in time when we should stop waiting, not the
     * absolute time in ns. Therefore, we need to compute the delta from now to
@@ -94,12 +158,53 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
    }
 }
 
+/* The runtime moves the payload of a binary semaphore that a submit waits on
+ * into a temporary once the queue has a submit thread. Swapping the shared
+ * events hands the payload over and leaves src with an unsignaled event.
+ */
+VkResult
+kk_sync_binary_move(struct vk_device *device, struct vk_sync *dst,
+                    struct vk_sync *src)
+{
+   struct vk_sync_binary *dst_binary = vk_sync_as_binary(dst);
+   struct vk_sync_binary *src_binary = vk_sync_as_binary(src);
+   struct kk_sync_timeline *dst_timeline =
+      container_of(&dst_binary->timeline, struct kk_sync_timeline, base);
+   struct kk_sync_timeline *src_timeline =
+      container_of(&src_binary->timeline, struct kk_sync_timeline, base);
+
+   mtx_lock(&src_timeline->pending_mutex);
+   mtx_lock(&dst_timeline->pending_mutex);
+
+   mtl_shared_event *handle = dst_timeline->mtl_handle;
+   dst_timeline->mtl_handle = src_timeline->mtl_handle;
+   src_timeline->mtl_handle = handle;
+
+   const uint64_t pending = dst_timeline->pending_value;
+   dst_timeline->pending_value = src_timeline->pending_value;
+   src_timeline->pending_value = pending;
+
+   dst_binary->next_point = src_binary->next_point;
+   src_binary->next_point = src_timeline->pending_value + 1;
+
+   mtx_unlock(&dst_timeline->pending_mutex);
+   mtx_unlock(&src_timeline->pending_mutex);
+
+   return VK_SUCCESS;
+}
+
+/* No VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL: a Metal 4 queue that waits for an
+ * event value goes on without it, and reports no error, if nothing signaled
+ * the value about four seconds after the wait was encoded. The runtime then
+ * holds a submit back on its submit thread until every value it waits for is
+ * pending, so the queue only waits for values that the host signaled or that
+ * work committed before it signals.
+ */
 const struct vk_sync_type kk_sync_type = {
    .size = sizeof(struct kk_sync_timeline),
    .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_GPU_WAIT |
                VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL |
-               VK_SYNC_FEATURE_WAIT_PENDING |
-               VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL,
+               VK_SYNC_FEATURE_WAIT_PENDING,
    .init = kk_timeline_init,
    .finish = kk_timeline_finish,
    .signal = kk_timeline_signal,
