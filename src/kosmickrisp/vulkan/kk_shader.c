@@ -119,12 +119,21 @@ has_static_depth_stencil_state(const struct vk_graphics_pipeline_state *state)
       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK));
 }
 
+static bool kk_is_possible_both_depth_clip_clamp(
+   const struct vk_graphics_pipeline_state *state, bool enabled);
+
+static inline uint8_t
+kk_get_logical_color_att_index(const struct vk_graphics_pipeline_state *state,
+                               uint8_t i);
+
 struct kk_vs_key {
    enum mesa_prim prim;
    struct vk_vertex_input_state vi;
    bool line_stipple;
    /* Adds a GS, see kk_create_polygon_point_gs */
    bool polygon_points;
+   /* Depth clipping and clamping can both be off, see kk_lower_hw_vs */
+   bool no_depth_clip_clamp;
 };
 
 static enum mesa_prim
@@ -145,6 +154,8 @@ kk_populate_vs_key(struct kk_vs_key *key,
    key->line_stipple = state->rs && state->rs->line.stipple.enable;
    key->polygon_points =
       state->rs && state->rs->polygon_mode == VK_POLYGON_MODE_POINT;
+   key->no_depth_clip_clamp =
+      kk_is_possible_both_depth_clip_clamp(state, false);
 }
 
 struct kk_fs_key {
@@ -160,8 +171,19 @@ struct kk_fs_key {
    bool has_stencil;
    bool dynamic_input_attachment_map;
    bool line_stipple;
+   /* Whether the state copied above was there: none isn't the same as zero */
+   bool has_cb;
+   bool has_ds;
+   bool has_ms;
+   /* Depth clipping and clamping can both be on, the shader clamps then */
+   bool depth_clip_clamp;
+   bool has_ial;
    uint8_t depth_input_att;
    uint8_t stencil_input_att;
+   uint8_t input_att_count;
+   uint8_t color_att_count;
+   uint8_t input_color_map[MESA_VK_MAX_COLOR_ATTACHMENTS];
+   uint8_t color_map[MESA_VK_MAX_COLOR_ATTACHMENTS];
 };
 
 static void
@@ -206,6 +228,21 @@ kk_populate_fs_key(struct kk_fs_key *key,
 
    /* Discards in the shader, see kk_nir_lower_line_stipple */
    key->line_stipple = state->rs && state->rs->line.stipple.enable;
+   key->has_cb = state->cb != NULL;
+   key->has_ds = has_static_depth_stencil_state(state);
+   key->has_ms = state->ms != NULL;
+   key->depth_clip_clamp = kk_is_possible_both_depth_clip_clamp(state, true);
+
+   /* The attachment maps are lowered into the shader */
+   key->has_ial = state->ial != NULL;
+   if (state->ial) {
+      key->input_att_count = state->ial->color_attachment_count;
+      memcpy(key->input_color_map, state->ial->color_map,
+             sizeof(key->input_color_map));
+   }
+   key->color_att_count = state->rp->color_attachment_count;
+   for (uint32_t i = 0; i < MESA_VK_MAX_COLOR_ATTACHMENTS; i++)
+      key->color_map[i] = kk_get_logical_color_att_index(state, i);
 }
 
 enum kk_feature_key {
@@ -292,7 +329,10 @@ kk_hash_graphics_state(struct vk_physical_device *device,
       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
    }
 
-   if (stages & VK_SHADER_STAGE_FRAGMENT_BIT) {
+   /* Not only with a fragment shader: the vertex shader keeps the formats,
+    * depth/stencil state and sample count of the pipeline, and a pipeline
+    * without a fragment shader gets an empty one made from this state. */
+   if (stages & VK_SHADER_STAGE_ALL_GRAPHICS) {
       struct kk_fs_key key;
       kk_populate_fs_key(&key, state);
       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
