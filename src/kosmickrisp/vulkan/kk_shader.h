@@ -172,6 +172,8 @@ struct kk_shader {
    struct msl_compile_data gs_count;
    struct msl_compile_data gs_pre;
    struct msl_compile_data fs_stats;
+   struct list_head lru_link;
+   bool lru_linked;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
@@ -205,8 +207,10 @@ bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
 
 bool kk_nir_lower_poly(struct nir_shader *nir);
 
-mtl_render_pipeline_state *kk_shader_get_stats_pipeline(struct kk_device *dev,
-                                                        struct kk_shader *vs);
+mtl_render_pipeline_state *kk_shader_get_render_pipeline(struct kk_device *dev,
+                                                         struct kk_shader *vs,
+                                                         bool fs_stats);
+void kk_device_finish_render_pipelines(struct kk_device *dev);
 bool kk_nir_lower_null_images(nir_shader *nir);
 
 bool kk_nir_lower_textures(nir_shader *nir);

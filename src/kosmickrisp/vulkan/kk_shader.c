@@ -38,6 +38,10 @@
 #include <zlib.h>
 #endif
 
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
+
 static const nir_shader_compiler_options *
 kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs)
@@ -1375,11 +1379,77 @@ kk_shader_gs_info(const struct kk_shader_info *info)
    return NULL;
 }
 
+#ifdef __APPLE__
+static malloc_zone_t *kk_msl_zone;
+static util_once_flag kk_msl_zone_once = UTIL_ONCE_FLAG_INIT;
+static uint32_t kk_compile_pressure_counter;
+
+static void
+kk_msl_zone_init(void)
+{
+   kk_msl_zone = malloc_create_zone(0, 0);
+   if (kk_msl_zone != NULL)
+      malloc_set_zone_name(kk_msl_zone, "kk_msl");
+}
+
+static malloc_zone_t *
+kk_msl_get_zone(void)
+{
+   util_call_once(&kk_msl_zone_once, kk_msl_zone_init);
+   return kk_msl_zone;
+}
+
+static void *
+kk_msl_alloc(size_t size)
+{
+   malloc_zone_t *zone = kk_msl_get_zone();
+   if (zone != NULL)
+      return malloc_zone_malloc(zone, size);
+   return malloc(size);
+}
+
+static void
+kk_msl_free_buf(void *ptr)
+{
+   if (ptr == NULL)
+      return;
+   malloc_zone_t *zone = kk_msl_get_zone();
+   if (zone != NULL)
+      malloc_zone_free(zone, ptr);
+   else
+      free(ptr);
+}
+
+static void
+kk_maybe_relieve_malloc_pressure(void)
+{
+   if ((p_atomic_inc_return(&kk_compile_pressure_counter) & 255u) == 0u)
+      malloc_zone_pressure_relief(NULL, 0);
+}
+#else
+static void *
+kk_msl_alloc(size_t size)
+{
+   return malloc(size);
+}
+
+static void
+kk_msl_free_buf(void *ptr)
+{
+   free(ptr);
+}
+
+static void
+kk_maybe_relieve_malloc_pressure(void)
+{
+}
+#endif
+
 static void
 kk_msl_free(struct msl_compile_data *data)
 {
-   ralloc_free((void *)data->entrypoint_name);
-   ralloc_free((void *)data->code);
+   kk_msl_free_buf(data->entrypoint_name);
+   kk_msl_free_buf(data->code);
    memset(data, 0, sizeof(*data));
 }
 
@@ -1398,7 +1468,7 @@ kk_msl_store(const char *msl, struct msl_compile_data *data)
          int ret = compress2(tmp, &dest_len, (const Bytef *)msl, raw_len,
                              Z_DEFAULT_COMPRESSION);
          if (ret == Z_OK && dest_len < raw_len && dest_len <= UINT32_MAX) {
-            data->code = ralloc_array(NULL, char, dest_len);
+            data->code = kk_msl_alloc(dest_len);
             if (data->code != NULL) {
                memcpy(data->code, tmp, dest_len);
                data->code_size = dest_len;
@@ -1412,7 +1482,7 @@ kk_msl_store(const char *msl, struct msl_compile_data *data)
    }
 #endif
 
-   data->code = ralloc_array(NULL, char, raw_len);
+   data->code = kk_msl_alloc(raw_len);
    if (data->code != NULL) {
       memcpy(data->code, msl, raw_len);
       data->code_size = raw_len;
@@ -1471,13 +1541,26 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
       pipe->gfx.pre_render_count = 0u;
 
       /* Graphics pipeline. */
-      mtl_release(pipe->gfx.render);
-      if (pipe->gfx.render_stats)
-         mtl_release(pipe->gfx.render_stats);
+      mtl_render_pipeline_state *render;
+      mtl_render_pipeline_state *render_stats;
+      simple_mtx_lock(&dev->render_pipelines.lock);
+      if (shader->lru_linked) {
+         list_delinit(&shader->lru_link);
+         shader->lru_linked = false;
+         dev->render_pipelines.count--;
+      }
+      render = pipe->gfx.render;
+      render_stats = pipe->gfx.render_stats;
+      pipe->gfx.render = NULL;
       pipe->gfx.render_stats = NULL;
+      simple_mtx_unlock(&dev->render_pipelines.lock);
+
+      if (render)
+         mtl_release(render);
+      if (render_stats)
+         mtl_release(render_stats);
       if (pipe->gfx.ds_handle)
          mtl_release(pipe->gfx.ds_handle);
-      pipe->gfx.render = NULL;
       pipe->gfx.ds_handle = NULL;
 
       if (pipe->gfx.gs_count)
@@ -1500,7 +1583,10 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
    kk_msl_free(&shader->gs_pre);
    kk_msl_free(&shader->fs_stats);
 
+   bool is_vs = shader->info.stage == MESA_SHADER_VERTEX;
    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
+   if (is_vs)
+      kk_maybe_relieve_malloc_pressure();
 }
 
 static bool
@@ -1906,12 +1992,10 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    kk_msl_store(msl, data);
    ralloc_free(msl);
    const char *entrypoint_name = nir_shader_get_entrypoint(nir)->function->name;
-
-   /* We need to steal so it doesn't get destroyed with the nir. Needs to happen
-    * after nir_to_msl since that's where we rename the entrypoint.
-    */
-   ralloc_steal(NULL, (void *)entrypoint_name);
-   data->entrypoint_name = (char *)entrypoint_name;
+   size_t name_len = strlen(entrypoint_name) + 1;
+   data->entrypoint_name = kk_msl_alloc(name_len);
+   if (data->entrypoint_name != NULL)
+      memcpy(data->entrypoint_name, entrypoint_name, name_len);
 
    ralloc_free(nir);
 }
@@ -2597,6 +2681,80 @@ destroy_vertex:
    return render;
 }
 
+static void
+kk_render_pipeline_lru_evict_locked(
+   struct kk_device *dev, struct kk_shader *keep,
+   mtl_render_pipeline_state **evicted_render,
+   mtl_render_pipeline_state **evicted_stats)
+{
+   *evicted_render = NULL;
+   *evicted_stats = NULL;
+
+   if (dev->render_pipelines.max_count == 0u ||
+       dev->render_pipelines.count <= dev->render_pipelines.max_count)
+      return;
+
+   struct kk_shader *victim =
+      list_last_entry(&dev->render_pipelines.lru, struct kk_shader, lru_link);
+   if (victim == keep)
+      return;
+
+   list_delinit(&victim->lru_link);
+   victim->lru_linked = false;
+   dev->render_pipelines.count--;
+
+   *evicted_render = victim->pipeline.gfx.render;
+   victim->pipeline.gfx.render = NULL;
+   *evicted_stats = victim->pipeline.gfx.render_stats;
+   victim->pipeline.gfx.render_stats = NULL;
+}
+
+static void
+kk_render_pipeline_lru_track(struct kk_device *dev, struct kk_shader *vs)
+{
+   mtl_render_pipeline_state *evicted_render = NULL;
+   mtl_render_pipeline_state *evicted_stats = NULL;
+
+   simple_mtx_lock(&dev->render_pipelines.lock);
+   if (vs->lru_linked) {
+      list_del(&vs->lru_link);
+   } else {
+      vs->lru_linked = true;
+      dev->render_pipelines.count++;
+   }
+   list_add(&vs->lru_link, &dev->render_pipelines.lru);
+   kk_render_pipeline_lru_evict_locked(dev, vs, &evicted_render,
+                                       &evicted_stats);
+   simple_mtx_unlock(&dev->render_pipelines.lock);
+
+   if (evicted_render)
+      mtl_release(evicted_render);
+   if (evicted_stats)
+      mtl_release(evicted_stats);
+}
+
+void
+kk_device_finish_render_pipelines(struct kk_device *dev)
+{
+   simple_mtx_lock(&dev->render_pipelines.lock);
+   list_for_each_entry_safe(struct kk_shader, vs, &dev->render_pipelines.lru,
+                            lru_link) {
+      list_delinit(&vs->lru_link);
+      vs->lru_linked = false;
+      if (vs->pipeline.gfx.render) {
+         mtl_release(vs->pipeline.gfx.render);
+         vs->pipeline.gfx.render = NULL;
+      }
+      if (vs->pipeline.gfx.render_stats) {
+         mtl_release(vs->pipeline.gfx.render_stats);
+         vs->pipeline.gfx.render_stats = NULL;
+      }
+   }
+   dev->render_pipelines.count = 0u;
+   simple_mtx_unlock(&dev->render_pipelines.lock);
+   simple_mtx_destroy(&dev->render_pipelines.lock);
+}
+
 static VkResult
 kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 {
@@ -2660,29 +2818,79 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
                              BITFIELD_BIT(MESA_SHADER_GEOMETRY)));
    pipe->gfx.render = kk_new_render_pipeline(
       device, vs, &vs->msl_data[MESA_SHADER_FRAGMENT], &pipe->gfx.render_icb);
-   if (pipe->gfx.render == NULL)
+   if (pipe->gfx.render == NULL) {
       result = VK_ERROR_INVALID_SHADER_NV;
+   } else {
+      kk_render_pipeline_lru_track(device, vs);
+   }
 
+   kk_maybe_relieve_malloc_pressure();
    return result;
 }
 
 mtl_render_pipeline_state *
-kk_shader_get_stats_pipeline(struct kk_device *dev, struct kk_shader *vs)
+kk_shader_get_render_pipeline(struct kk_device *dev, struct kk_shader *vs,
+                              bool fs_stats)
 {
-   mtl_render_pipeline_state *render = p_atomic_read(&vs->pipeline.gfx.render_stats);
-   if (render || !vs->info.has_fs_stats)
-      return render;
-
-   render = kk_new_render_pipeline(dev, vs, &vs->fs_stats, NULL);
-   if (render == NULL)
+   if (fs_stats && !vs->info.has_fs_stats)
       return NULL;
 
-   mtl_render_pipeline_state *old =
-      p_atomic_cmpxchg(&vs->pipeline.gfx.render_stats, NULL, render);
-   if (old) {
-      mtl_release(render);
-      return old;
+   simple_mtx_lock(&dev->render_pipelines.lock);
+   mtl_render_pipeline_state *render =
+      fs_stats ? vs->pipeline.gfx.render_stats : vs->pipeline.gfx.render;
+   if (render != NULL) {
+      if (vs->lru_linked) {
+         list_del(&vs->lru_link);
+         list_add(&vs->lru_link, &dev->render_pipelines.lru);
+      }
+      mtl_retain(render);
+      simple_mtx_unlock(&dev->render_pipelines.lock);
+      return render;
    }
+   simple_mtx_unlock(&dev->render_pipelines.lock);
+
+   bool icb = vs->pipeline.gfx.render_icb;
+   mtl_render_pipeline_state *built = kk_new_render_pipeline(
+      dev, vs, fs_stats ? &vs->fs_stats : &vs->msl_data[MESA_SHADER_FRAGMENT],
+      fs_stats ? NULL : &icb);
+   if (built == NULL)
+      return NULL;
+
+   mtl_render_pipeline_state *evicted_render = NULL;
+   mtl_render_pipeline_state *evicted_stats = NULL;
+   mtl_render_pipeline_state *discard = NULL;
+
+   simple_mtx_lock(&dev->render_pipelines.lock);
+   mtl_render_pipeline_state **slot = fs_stats ? &vs->pipeline.gfx.render_stats
+                                               : &vs->pipeline.gfx.render;
+   if (*slot != NULL) {
+      render = *slot;
+      discard = built;
+   } else {
+      *slot = built;
+      render = built;
+   }
+
+   if (vs->lru_linked) {
+      list_del(&vs->lru_link);
+   } else {
+      vs->lru_linked = true;
+      dev->render_pipelines.count++;
+   }
+   list_add(&vs->lru_link, &dev->render_pipelines.lru);
+   mtl_retain(render);
+   kk_render_pipeline_lru_evict_locked(dev, vs, &evicted_render,
+                                       &evicted_stats);
+   simple_mtx_unlock(&dev->render_pipelines.lock);
+
+   if (discard)
+      mtl_release(discard);
+   if (evicted_render)
+      mtl_release(evicted_render);
+   if (evicted_stats)
+      mtl_release(evicted_stats);
+
+   kk_maybe_relieve_malloc_pressure();
    return render;
 }
 
@@ -3435,7 +3643,7 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
 #endif
    }
 
-   data->entrypoint_name = ralloc_array(NULL, char, entrypoint_length);
+   data->entrypoint_name = kk_msl_alloc(entrypoint_length);
    if (data->entrypoint_name == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -3444,7 +3652,7 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
    if (code_size > 0) {
-      data->code = ralloc_array(NULL, char, code_size);
+      data->code = kk_msl_alloc(code_size);
       if (data->code == NULL)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
 

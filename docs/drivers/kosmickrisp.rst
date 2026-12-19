@@ -80,6 +80,7 @@ KosmicKrisp specific environment variables:
 - ``MESA_KK_GPU_CAPTURE_IMMEDIATELY``: Starts Metal capture at device creation and ends it at device destruction. Set to ``1`` to activate.
 - ``MESA_KK_GPU_CAPTURE_DIRECTORY``: Metal capture will be saved to the specified directory, as ``<program name>-<pid>-<n>.gputrace`` for the ``n``-th capture of the process, the program name (``getprogname()``) without a trailing ``.exe`` of any case. Defaults to Xcode if no path is provided.
 - ``MESA_KK_DISABLE_WORKAROUNDS``: Provide ``all`` to disable all workarounds. Otherwise, provide a comma separated list to disable wanted workarounds e.g. ``1,3,4`` to disable workaround 1, 3 and 4.
+- ``MESA_KK_MAX_RENDER_PIPELINES``: Maximum number of live Metal render pipeline state objects kept per ``VkDevice`` before LRU eviction (defaults to ``2048``; ``0`` disables eviction). Evicted pipelines retain their compressed MSL and are rebuilt on demand at draw time.
 - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
   - ``image_view_min_lod`` to advertise ``VK_EXT_image_view_min_lod`` for M1-M5 GPUs.
   - ``optimize_e5r9g9b9`` to use allowGPUOptimizedContents with this format, which causes some CTS tests for vkCmdCopyImage() to fail

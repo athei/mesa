@@ -32,6 +32,7 @@
 #include "vk_pipeline_cache.h"
 
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 
 #include <time.h>
 
@@ -388,6 +389,14 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->vk.check_status = kk_check_status;
    kk_device_init_timestamps(dev);
 
+   simple_mtx_init(&dev->render_pipelines.lock, mtx_plain);
+   list_inithead(&dev->render_pipelines.lru);
+   dev->render_pipelines.count = 0u;
+   int64_t max_render_pipelines =
+      debug_get_num_option("MESA_KK_MAX_RENDER_PIPELINES", 2048);
+   dev->render_pipelines.max_count =
+      max_render_pipelines > 0 ? (uint32_t)max_render_pipelines : 0u;
+
    /* Create a new Metal pipeline compiler for the device */
    dev->mtl_compiler_handle = kk_acquire_compiler(dev);
    if (dev->mtl_compiler_handle == NULL)
@@ -484,6 +493,7 @@ fail_vab_memory:
 fail_compiler:
    kk_release_compiler(dev);
 fail_init:
+   kk_device_finish_render_pipelines(dev);
    kk_device_finish_timestamps(dev);
    vk_device_finish(&dev->vk);
 fail_alloc:
@@ -532,6 +542,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    /* After the queue, whose command buffers return their timestamp entries
     * and indirect command buffers */
+   kk_device_finish_render_pipelines(dev);
    kk_device_finish_timestamps(dev);
    kk_device_finish_icbs(dev);
 
