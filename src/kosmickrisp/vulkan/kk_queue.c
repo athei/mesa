@@ -230,17 +230,42 @@ kk_cmd_buffer_has_work(struct kk_cmd_buffer *cmd)
    return cmd->metal.cmd_buf;
 }
 
-static void
-kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
-                mtl_feedback_handler_callback callback, void *user_data)
+/* Puts the Metal command buffers of cmd into the queue's commit array in
+ * commit order: those it finished before (pre-render compute and split
+ * render passes, kk_cmd_buffer.c) and then the open one. Returns false when
+ * out of memory. */
+static bool
+kk_queue_gather_cmd_bufs(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
 {
    assert(kk_cmd_buffer_has_work(cmd));
 
+   uint32_t done_count =
+      util_dynarray_num_elements(&cmd->metal.done_bufs, mtl_command_buffer *);
+   /* util_dynarray_resize returns a pointer past the old contents, so the
+    * list is written from the array's data after a clear. */
+   util_dynarray_clear(&queue->commit_bufs);
+   if (!util_dynarray_resize(&queue->commit_bufs, mtl_command_buffer *,
+                             done_count + 1u))
+      return false;
+
+   mtl_command_buffer **bufs = queue->commit_bufs.data;
+   memcpy(bufs, cmd->metal.done_bufs.data,
+          done_count * sizeof(mtl_command_buffer *));
+   bufs[done_count] = cmd->metal.cmd_buf;
+   return true;
+}
+
+/* Commits what kk_queue_gather_cmd_bufs gathered */
+static void
+kk_queue_commit(struct kk_queue *queue, mtl_feedback_handler_callback callback,
+                void *user_data)
+{
    mtl_commit_options *options = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(options, callback, user_data);
-
-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
-                            options);
+   mtl_command_queue_commit(
+      queue->mtl_handle, queue->commit_bufs.data,
+      util_dynarray_num_elements(&queue->commit_bufs, mtl_command_buffer *),
+      options);
    mtl_release(options);
 }
 
@@ -292,6 +317,11 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
    if (!kk_cmd_buffer_has_work(rerecord))
       goto release;
 
+   if (!kk_queue_gather_cmd_bufs(queue, rerecord)) {
+      result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto release;
+   }
+
    /* Need to ensure the new buffers allocated at record are resident. */
    kk_device_make_resources_resident(dev);
 
@@ -302,7 +332,7 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
       goto release;
    }
    queue->commits_in_flight++;
-   kk_queue_commit(queue, rerecord, rerecord_commit_callback, commit);
+   kk_queue_commit(queue, rerecord_commit_callback, commit);
 
    mtx_unlock(&queue->mutex);
    return VK_SUCCESS;
@@ -633,13 +663,15 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
          if (result != VK_SUCCESS)
             return result;
       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+         if (!kk_queue_gather_cmd_bufs(queue, cmd_buffer))
+            return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
          mtx_lock(&queue->mutex);
          struct kk_commit_data *commit =
             kk_queue_begin_commit_locked(queue, NULL);
          mtx_unlock(&queue->mutex);
          if (commit == NULL)
             return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
-         kk_queue_commit(queue, cmd_buffer, commit_callback, commit);
+         kk_queue_commit(queue, commit_callback, commit);
       }
 
       cmd_buffer->submitted = true;
@@ -715,6 +747,7 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
    queue->commits_in_flight = 0u;
    queue->work_in_flight = 0u;
    queue->last_completion_ns = 0u;
+   queue->commit_bufs = UTIL_DYNARRAY_INIT;
    list_inithead(&queue->commits);
    list_inithead(&queue->free_commits);
    mtx_init(&queue->mutex, mtx_plain);
@@ -745,6 +778,7 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
    kk_DestroyCommandPool(kk_device_to_handle(dev),
                          kk_cmd_pool_to_handle(queue->cmd_pool), NULL);
    util_dynarray_fini(&queue->free_cmd_buffers);
+   util_dynarray_fini(&queue->commit_bufs);
    assert(list_is_empty(&queue->commits));
    list_for_each_entry_safe(struct kk_commit_data, commit, &queue->free_commits,
                             link)

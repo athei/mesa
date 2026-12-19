@@ -1161,13 +1161,15 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
    }
 }
 
+#define KK_HEAP_SIZE_B (128u * 1024u * 1024u)
+
 static void
 kk_init_heap(const void *data)
 {
    struct kk_cmd_buffer *cmd = (struct kk_cmd_buffer *)data;
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
-   size_t size = 128 * 1024 * 1024;
+   size_t size = KK_HEAP_SIZE_B;
    kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap);
 
    struct poly_heap *map = (struct poly_heap *)dev->heap->cpu;
@@ -1194,7 +1196,7 @@ kk_heap(struct kk_cmd_buffer *cmd)
                                      MTL_STAGE_DISPATCH,
                                      MTL_VISIBILITY_OPTION_DEVICE);
 
-      enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+      enum mtl_stages used_stages = mtl_compute_used_stages(enc);
       if (used_stages & MTL_STAGE_DISPATCH)
          mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
                                           MTL_STAGE_DISPATCH,
@@ -1952,9 +1954,11 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* Intra-encoder barrier in case there's more pre-draw compute work after
     * this. */
-   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH,
-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   if (!cmd->metal.pre_render_active || mesa_prim_has_adjacency(data->prim)) {
+      mtl_barrier_after_encoder_stages(cs_get_compute(cmd), MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
 
    return true;
 }
@@ -1999,9 +2003,11 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* Intra-encoder barrier in case there's more pre-draw compute work after
     * this. */
-   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH,
-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   if (!cmd->metal.pre_render_active) {
+      mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
 
    return true;
 }
@@ -2300,9 +2306,11 @@ kk_unroll_provoking(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* Intra-encoder barrier in case there's more pre-draw compute work after
     * this. */
-   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH,
-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   if (!cmd->metal.pre_render_active) {
+      mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
    return true;
 }
 
@@ -2998,14 +3006,108 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    /* The kernel split the render encoder */
    kk_flush_gfx_state(cmd);
    mtl_render_encoder *render = cs_get_render(cmd);
-   /* The draws read their index copies in the geometry heap. The kernel that
-    * next resets the heap waits for them (kk_heap). */
+   /* The draws read their index copies in the geometry heap. A kernel after
+    * the render encoder that resets the heap waits for them (kk_heap), and
+    * the pre-render command buffer, which runs before the encoder, does not
+    * reset it under them (render_heap_read). */
+   if (data->indexed)
+      cmd->metal.render_heap_read = true;
    mtl_execute_commands_in_buffer(render, icb->handle, range.gpu);
 
    if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_VERTEX);
 
+   return true;
+}
+
+/* Upper bound of the geometry heap bytes that `kernels` unroll kernels
+ * allocate for the draw: each reserves the unrolled size of a draw without
+ * restarts, at most 8 B per vertex (libkk_unroll_provoking), and 16 B for
+ * alignment (poly_heap_alloc_offs). UINT64_MAX when the vertex count is not
+ * bounded on the CPU, as for a non-indexed indirect draw. */
+static uint64_t
+kk_unroll_heap_bound(struct kk_cmd_buffer *cmd,
+                     const struct kk_draw_command *data, uint32_t kernels)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   /* Any count above this is past half of the heap */
+   const uint64_t max_count = KK_HEAP_SIZE_B / 8u;
+   uint64_t bound_B = 0u;
+
+   /* An indexed indirect draw reads at most the bound index buffer. Under
+    * robustness and for a null index buffer (KK_WORKAROUND_12) the draw may
+    * read past it, and the kernels size their output from the GPU's
+    * indexCount, which the CPU does not know. */
+   bool range_bounds_indirect =
+      data->indexed && data->index_buffer_el_size_B &&
+      data->index_buffer.range != 0u &&
+      !dev->vk.enabled_features.robustBufferAccess2 &&
+      !dev->vk.enabled_features.pipelineRobustness;
+
+   for (uint32_t i = 0u; i < data->draw_count; i++) {
+      uint64_t count;
+      if (!data->indirect)
+         count = data->indexed ? data->indexed_draws[i].indexCount
+                               : data->draws[i].vertexCount;
+      else if (range_bounds_indirect)
+         count = data->index_buffer.range / data->index_buffer_el_size_B;
+      else
+         return UINT64_MAX;
+
+      if (count > max_count)
+         return UINT64_MAX;
+
+      uint64_t verts =
+         (uint64_t)u_decomposed_prims_for_vertices(data->prim, (int)count) *
+         mesa_vertices_per_prim(data->prim);
+      bound_B += kernels * (verts * 8u + 16u);
+   }
+
+   return bound_B;
+}
+
+/* Whether the `kernels` unroll kernels of a draw go into the pre-render
+ * command buffer of the render encoder (kk_cmd_pre_render_begin), which
+ * leaves the encoder open. Otherwise the render encoder ends for them, which
+ * on a tile-based GPU stores and loads the attachments. */
+static bool
+kk_draw_use_pre_render(struct kk_cmd_buffer *cmd,
+                       const struct kk_draw_command *data, uint32_t kernels,
+                       bool emulated, bool predicated)
+{
+   /* Tessellation and geometry shaders run more compute work per draw, which
+    * ends the render encoder anyway. */
+   if (cmd->metal.render == NULL || kernels == 0u || emulated)
+      return false;
+
+   cmd->wants_pre_render = true;
+
+   /* The pre-render command buffer runs before the render encoder, so it
+    * cannot see what the encoder wrote before a barrier inside it. Predicates
+    * and statistics run compute work of their own. */
+   if (!cmd->metal.render_cb_fresh || predicated || cmd->state.stats.active ||
+       cmd->state.gfx.render.seen_barrier)
+      return false;
+
+   /* The first heap use after a render encoder starts resets the heap
+    * (kk_heap; kk_cmd_buffer_dirty_all_gfx clears uses_heap unless keep_heap
+    * is set). In the pre-render command buffer that reset would free data the
+    * encoder's draws read, so when they do, a draw unrolls there only once
+    * the heap is in use again. */
+   if (cmd->metal.render_heap_read && !cmd->uses_heap)
+      return false;
+
+   /* The unrolled indices of a render encoder stay in the heap until it ends.
+    * Past half of the heap, end the encoder, which frees it. */
+   uint64_t bound_B = kk_unroll_heap_bound(cmd, data, kernels);
+   if (bound_B > KK_HEAP_SIZE_B / 2u - cmd->metal.pre_render_heap_B)
+      return false;
+
+   if (!kk_cmd_pre_render_begin(cmd))
+      return false;
+
+   cmd->metal.pre_render_heap_B += bound_B;
    return true;
 }
 
@@ -3031,8 +3133,23 @@ kk_draw_flushed(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    bool fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
 
    bool draw_requires_unroll = requires_unroll(cmd, data);
-   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
-       geom) {
+   bool needs_adjacency_unroll =
+      (!geom || kk_gs_is_passthrough(cmd)) &&
+      mesa_prim_has_adjacency(data->prim);
+   /* DGC's index copies are in the geometry heap already */
+   bool heap_input = data->unrolled;
+   bool use_pre_render = kk_draw_use_pre_render(
+      cmd, data, draw_requires_unroll + needs_adjacency_unroll, tess || geom,
+      draw_was_predicated);
+   /* The draw reads geometry heap data that compute work before its render
+    * encoder wrote */
+   bool reads_heap = tess || geom || heap_input ||
+                     (!use_pre_render &&
+                      (draw_requires_unroll || needs_adjacency_unroll));
+
+   if (!use_pre_render &&
+       (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
+        geom)) {
       /* Do a barrier here because the vertex shader is now executed as a
        * compute shader or relies on work that comes from a compute shader.
        * We want to avoid emitting MTL_STAGE_DISPATCH for regular
@@ -3065,16 +3182,23 @@ kk_draw_flushed(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
       bool unrolled = kk_draw_uses_provoking_ids(cmd, data)
                          ? kk_unroll_provoking(cmd, data)
                          : kk_unroll_geometry(cmd, data);
-      if (!unrolled)
+      if (!unrolled) {
+         if (use_pre_render)
+            kk_cmd_pre_render_end(cmd);
          return;
+      }
    }
 
-   if ((!geom || kk_gs_is_passthrough(cmd)) &&
-       mesa_prim_has_adjacency(data->prim) && !kk_unroll_adjacency(cmd, data))
+   if (needs_adjacency_unroll && !kk_unroll_adjacency(cmd, data)) {
+      if (use_pre_render)
+         kk_cmd_pre_render_end(cmd);
       return;
+   }
 
-   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) ||
-       draw_was_predicated) {
+   if (use_pre_render) {
+      kk_cmd_pre_render_end(cmd);
+   } else if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) ||
+              draw_was_predicated) {
       /* Make the unrolled geometry or the indirect command visible to the
        * vertex stage. Do this even when TESS/GS is active because that might
        * execute as a Metal VS. */
@@ -3136,6 +3260,9 @@ kk_draw_flushed(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
       }
 
       kk_dispatch_draw(cmd, draw_data);
+      /* After the draw, which may have started the render encoder */
+      if (reads_heap)
+         cmd->metal.render_heap_read = true;
    }
 
    cmd->keep_heap = keep_heap;

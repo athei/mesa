@@ -38,6 +38,9 @@ struct kk_queue {
    struct list_head free_commits;
    /* Uptime of the last commit feedback, 0 before the first. */
    uint64_t last_completion_ns;
+   /* The Metal command buffers of the commit being made, in commit order
+    * (kk_queue_gather_cmd_bufs). Submits to a queue are serialized. */
+   struct util_dynarray commit_bufs;
    mtx_t mutex;
    cnd_t cond;
 };
