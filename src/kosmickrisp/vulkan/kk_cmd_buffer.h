@@ -356,6 +356,7 @@ struct kk_cmd_buffer {
    /* Deferred writes due to being mid render encoder */
    struct util_dynarray post_render_writes;
    struct util_dynarray post_render_stats;
+   struct util_dynarray pending_query_copies;
 
    void *drawable;
    mtl_argument_table *argument_table;
@@ -396,6 +397,23 @@ struct kk_cmd_buffer {
       enum mtl_stages needs_consumer_barrier[10];
       enum mtl_stages chained_stages[10];
    } barrier;
+
+   /* Consecutive query resets or copies share one barrier before them and one
+    * after them (kk_cmd_flush_query_barrier). `op` is the kind of the open
+    * run. `encoding` is set while the run encodes its own dispatches, which
+    * must not flush it; every other dispatch flushes it first. */
+   struct {
+      uint8_t op;
+      bool encoding;
+      enum mtl_stages synced_stages;
+      enum mtl_stages post_stages;
+   } query_barrier;
+};
+
+enum kk_query_op {
+   KK_QUERY_OP_NONE = 0,
+   KK_QUERY_OP_COPY,
+   KK_QUERY_OP_RESET,
 };
 
 VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
@@ -432,6 +450,9 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
 void cs_start_render(struct kk_cmd_buffer *cmd);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
 mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+mtl_compute_encoder *cs_get_compute_no_query_flush(struct kk_cmd_buffer *cmd);
+void kk_cmd_flush_query_copies(struct kk_cmd_buffer *cmd);
+void kk_cmd_flush_query_barrier(struct kk_cmd_buffer *cmd, bool ending_encoder);
 void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
 bool kk_cmd_has_pending_ts_resolves(const struct kk_cmd_buffer *cmd);
 void cs_end(struct kk_cmd_buffer *cmd);

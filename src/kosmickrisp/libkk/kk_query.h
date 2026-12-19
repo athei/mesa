@@ -16,6 +16,17 @@ struct libkk_imm_write {
    uint32_t value;
 };
 
+struct libkk_copy_query_entry {
+   DEVICE(uint32_t) availability;
+   DEVICE(uint64_t) results;
+   DEVICE(uint16_t) oq_index;
+   uint64_t dst_addr;
+   uint32_t query;
+   uint32_t flags;
+   uint16_t reports_per_query;
+   uint16_t _pad;
+};
+
 #define LIBKK_QUERY_UNAVAILABLE (uint64_t)((int64_t)-1)
 
 struct libkk_stats_draw {
