@@ -2813,15 +2813,22 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 
    /* Only draws without a tessellation or geometry stage run from indirect
     * command buffers */
-   pipe->gfx.render_icb = !(vs->info.vs.additional_stages_bits &
-                            (BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
-                             BITFIELD_BIT(MESA_SHADER_GEOMETRY)));
-   pipe->gfx.render = kk_new_render_pipeline(
-      device, vs, &vs->msl_data[MESA_SHADER_FRAGMENT], &pipe->gfx.render_icb);
-   if (pipe->gfx.render == NULL) {
-      result = VK_ERROR_INVALID_SHADER_NV;
+   bool want_icb = !(vs->info.vs.additional_stages_bits &
+                     (BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
+                      BITFIELD_BIT(MESA_SHADER_GEOMETRY)));
+   if (device->render_pipelines.lazy) {
+      pipe->gfx.render_icb = false;
+      pipe->gfx.render = NULL;
    } else {
-      kk_render_pipeline_lru_track(device, vs);
+      pipe->gfx.render_icb = want_icb;
+      pipe->gfx.render = kk_new_render_pipeline(
+         device, vs, &vs->msl_data[MESA_SHADER_FRAGMENT],
+         &pipe->gfx.render_icb);
+      if (pipe->gfx.render == NULL) {
+         result = VK_ERROR_INVALID_SHADER_NV;
+      } else {
+         kk_render_pipeline_lru_track(device, vs);
+      }
    }
 
    kk_maybe_relieve_malloc_pressure();
@@ -2849,7 +2856,9 @@ kk_shader_get_render_pipeline(struct kk_device *dev, struct kk_shader *vs,
    }
    simple_mtx_unlock(&dev->render_pipelines.lock);
 
-   bool icb = vs->pipeline.gfx.render_icb;
+   bool icb = !(vs->info.vs.additional_stages_bits &
+                (BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
+                 BITFIELD_BIT(MESA_SHADER_GEOMETRY)));
    mtl_render_pipeline_state *built = kk_new_render_pipeline(
       dev, vs, fs_stats ? &vs->fs_stats : &vs->msl_data[MESA_SHADER_FRAGMENT],
       fs_stats ? NULL : &icb);
@@ -2868,6 +2877,8 @@ kk_shader_get_render_pipeline(struct kk_device *dev, struct kk_shader *vs,
       discard = built;
    } else {
       *slot = built;
+      if (!fs_stats)
+         p_atomic_set(&vs->pipeline.gfx.render_icb, icb);
       render = built;
    }
 

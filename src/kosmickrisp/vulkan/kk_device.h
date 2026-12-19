@@ -165,6 +165,7 @@ struct kk_device {
       struct list_head lru;
       uint32_t count;
       uint32_t max_count;
+      bool lazy;
    } render_pipelines;
 };
 

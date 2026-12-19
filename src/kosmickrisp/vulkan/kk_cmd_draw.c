@@ -2919,7 +2919,7 @@ kk_can_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* The bound pipeline has to support indirect command buffers. Statistics
     * use another pipeline. */
-   if (!dev->icbs.fill || !vs || !vs->pipeline.gfx.render_icb ||
+   if (!dev->icbs.fill || !vs || !p_atomic_read(&vs->pipeline.gfx.render_icb) ||
        cmd->state.stats.active || kk_stats_fs_counter(cmd))
       return false;
 

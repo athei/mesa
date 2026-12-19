@@ -396,6 +396,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       debug_get_num_option("MESA_KK_MAX_RENDER_PIPELINES", 2048);
    dev->render_pipelines.max_count =
       max_render_pipelines > 0 ? (uint32_t)max_render_pipelines : 0u;
+   dev->render_pipelines.lazy =
+      debug_get_bool_option("MESA_KK_LAZY_PIPELINE", false);
 
    /* Create a new Metal pipeline compiler for the device */
    dev->mtl_compiler_handle = kk_acquire_compiler(dev);
