@@ -61,13 +61,25 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->large_bos);
    util_dynarray_clear(&cmd->post_render_writes);
    util_dynarray_clear(&cmd->post_render_stats);
+   util_dynarray_clear(&cmd->pending_query_copies);
    util_dynarray_clear(&cmd->ts_resolves);
    util_dynarray_clear(&cmd->ts_fills);
    util_dynarray_clear(&cmd->ts_stage_map);
    cmd->ts_shared.heap = NULL;
    cmd->ts_written = false;
+   cmd->query_barrier.op = KK_QUERY_OP_NONE;
+   cmd->query_barrier.synced_stages = 0u;
+   cmd->query_barrier.post_stages = 0u;
    kk_timestamp_entries_release(dev, &cmd->ts_entries);
    kk_icbs_release(dev, &cmd->icbs);
+
+   util_dynarray_foreach(&cmd->metal.done_bufs, mtl_command_buffer *, cb) {
+      kk_cmd_pool_return_cmd_buf(pool, *cb);
+   }
+   util_dynarray_clear(&cmd->metal.done_bufs);
+   cmd->metal.cmd_buf_used = false;
+   cmd->metal.cmd_buf_debug_depth = 0u;
+   cmd->metal.pre_render_active = false;
 }
 
 /* Ends Metal command buffer recording and returns allocator to pool for reuse */
@@ -115,6 +127,11 @@ end_recording(struct kk_cmd_buffer *cmd, bool flush_ts_resolves)
    mtl_end_command_buffer(cmd->metal.cmd_buf);
    kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
    cmd->metal.allocator = NULL;
+   if (cmd->metal.pre_render_allocator) {
+      kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd),
+                                   cmd->metal.pre_render_allocator);
+      cmd->metal.pre_render_allocator = NULL;
+   }
 }
 
 static void
@@ -134,14 +151,18 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    cmd->metal.cmd_buf = NULL;
 
    mtl_release(cmd->argument_table);
+   if (cmd->metal.pre_render_arg_table)
+      mtl_release(cmd->metal.pre_render_arg_table);
 
    vk_command_buffer_finish(&cmd->vk);
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    kk_cmd_release_resources(dev, cmd);
+   util_dynarray_fini(&cmd->metal.done_bufs);
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->post_render_stats);
+   util_dynarray_fini(&cmd->pending_query_copies);
    util_dynarray_fini(&cmd->ts_resolves);
    util_dynarray_fini(&cmd->ts_fills);
    util_dynarray_fini(&cmd->ts_stage_map);
@@ -176,6 +197,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    if (result != VK_SUCCESS)
       goto alloc_fail;
 
+   cmd->metal.done_bufs = UTIL_DYNARRAY_INIT;
    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
    cmd->ts_fills = UTIL_DYNARRAY_INIT;
    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
@@ -183,6 +205,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->icbs = UTIL_DYNARRAY_INIT;
    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
    cmd->post_render_stats = UTIL_DYNARRAY_INIT;
+   cmd->pending_query_copies = UTIL_DYNARRAY_INIT;
 
    {
       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
@@ -285,6 +308,9 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
          goto fail_allocator;
    }
    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
+   cmd->metal.cmd_buf_used = false;
+   cmd->metal.cmd_buf_debug_depth = 0u;
+   cmd->metal.pre_render_active = false;
 
    return VK_SUCCESS;
 
@@ -374,8 +400,38 @@ cs_start_render(struct kk_cmd_buffer *cmd)
    /* Ensure no other active encoder, aka compute */
    cs_end(cmd);
 
+   if (cmd->metal.cmd_buf_used) {
+      struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+      mtl_command_buffer *next_cb = kk_cmd_pool_get_cmd_buf(pool);
+      if (likely(next_cb)) {
+         for (uint32_t i = 0; i < cmd->metal.cmd_buf_debug_depth; i++)
+            mtl_command_buffer_pop_debug_group(cmd->metal.cmd_buf);
+         mtl_end_command_buffer(cmd->metal.cmd_buf);
+         util_dynarray_append(&cmd->metal.done_bufs, cmd->metal.cmd_buf);
+         cmd->metal.cmd_buf = next_cb;
+         mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
+         if (cmd->vk.base.object_name)
+            mtl_command_buffer_set_label(cmd->metal.cmd_buf,
+                                         cmd->vk.base.object_name);
+         if (cmd->drawable)
+            mtl_command_buffer_use_drawable_residency(cmd->metal.cmd_buf,
+                                                      cmd->drawable);
+         if (cmd->metal.cmd_buf_debug_depth > 0u) {
+            cmd->metal.cmd_buf_debug_depth = 0u;
+            util_dynarray_foreach(&cmd->vk.labels, VkDebugUtilsLabelEXT,
+                                  label) {
+               mtl_command_buffer_push_debug_group(cmd->metal.cmd_buf,
+                                                   label->pLabelName);
+               cmd->metal.cmd_buf_debug_depth++;
+            }
+         }
+         cmd->metal.cmd_buf_used = false;
+      }
+   }
+
    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
       cmd->metal.cmd_buf, state->render_pass_descriptor);
+   cmd->metal.cmd_buf_used = true;
    kk_ts_run_end(cmd);
 
    kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
@@ -385,6 +441,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
    state->render.write_available = false;
    state->render.ds_write_available = false;
    state->render.storage_write_available = false;
+   state->render.seen_barrier = false;
 
    uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
    uint32_t count = 0u;
@@ -422,9 +479,124 @@ cs_get_render(struct kk_cmd_buffer *cmd)
    return cmd->metal.render;
 }
 
-mtl_compute_encoder *
-cs_get_compute(struct kk_cmd_buffer *cmd)
+void
+kk_cmd_flush_query_copies(struct kk_cmd_buffer *cmd)
 {
+   uint32_t copy_count = util_dynarray_num_elements(
+      &cmd->pending_query_copies, struct libkk_copy_query_entry);
+   if (copy_count == 1) {
+      struct libkk_copy_query_entry *e = util_dynarray_element(
+         &cmd->pending_query_copies, struct libkk_copy_query_entry, 0);
+      struct libkk_copy_queries_args args = {
+         .availability = e->availability,
+         .results = e->results,
+         .oq_index = e->oq_index,
+         .dst_addr = e->dst_addr,
+         .dst_stride = 0u,
+         .first_query = e->query,
+         .flags = e->flags,
+         .reports_per_query = e->reports_per_query,
+      };
+      util_dynarray_clear(&cmd->pending_query_copies);
+      libkk_copy_queries_struct(cmd, kk_grid_1d(1), false, args);
+   } else if (copy_count > 1) {
+      struct kk_ptr copies_gpu =
+         kk_pool_upload(cmd, cmd->pending_query_copies.data,
+                        copy_count * sizeof(struct libkk_copy_query_entry), 8u);
+      util_dynarray_clear(&cmd->pending_query_copies);
+      if (likely(copies_gpu.gpu)) {
+         libkk_copy_queries_array(cmd, kk_grid_1d(copy_count), false,
+                                  copies_gpu.gpu);
+      }
+   }
+}
+
+void
+kk_cmd_flush_query_barrier(struct kk_cmd_buffer *cmd, bool ending_encoder)
+{
+   if (cmd->query_barrier.op == KK_QUERY_OP_NONE)
+      return;
+
+   kk_cmd_flush_query_copies(cmd);
+
+   if (cmd->metal.compute && cmd->query_barrier.post_stages) {
+      enum mtl_stages post_stages = cmd->query_barrier.post_stages;
+      if (!ending_encoder && (post_stages & MTL_STAGES_ALL_COMPUTE_ENCODER)) {
+         mtl_barrier_after_encoder_stages(
+            cmd->metal.compute, MTL_STAGE_DISPATCH,
+            post_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      }
+      mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                               post_stages,
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+
+   cmd->query_barrier.op = KK_QUERY_OP_NONE;
+   cmd->query_barrier.synced_stages = 0u;
+   cmd->query_barrier.post_stages = 0u;
+}
+
+bool
+kk_cmd_pre_render_begin(struct kk_cmd_buffer *cmd)
+{
+   assert(cmd->metal.render != NULL);
+   assert(!cmd->metal.pre_render_active);
+
+   if (cmd->metal.pre_render_compute == NULL) {
+      struct kk_device *dev = kk_cmd_buffer_device(cmd);
+      struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+
+      if (cmd->metal.pre_render_allocator == NULL) {
+         cmd->metal.pre_render_allocator = kk_cmd_pool_get_allocator(pool);
+         if (unlikely(!cmd->metal.pre_render_allocator))
+            return false;
+      }
+
+      if (cmd->metal.pre_render_arg_table == NULL) {
+         mtl_argument_table_descriptor *desc =
+            mtl_new_argument_table_descriptor();
+         mtl_set_max_buffer_binding_count(desc, 3u);
+         cmd->metal.pre_render_arg_table =
+            mtl_new_argument_table(dev->mtl_handle, desc);
+         mtl_set_address(cmd->metal.pre_render_arg_table,
+                         dev->samplers.table.bo->gpu, 1u);
+         mtl_release(desc);
+      }
+
+      cmd->metal.pre_render_cb = kk_cmd_pool_get_cmd_buf(pool);
+      if (unlikely(!cmd->metal.pre_render_cb))
+         return false;
+
+      mtl_begin_command_buffer(cmd->metal.pre_render_cb,
+                               cmd->metal.pre_render_allocator);
+      cmd->metal.pre_render_compute =
+         mtl_new_compute_command_encoder(cmd->metal.pre_render_cb);
+      mtl_compute_set_argument_table(cmd->metal.pre_render_compute,
+                                     cmd->metal.pre_render_arg_table);
+      mtl_barrier_after_queue_stages(cmd->metal.pre_render_compute,
+                                     kk_enabled_stages(dev),
+                                     MTL_STAGE_DISPATCH,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+
+   cmd->metal.pre_render_active = true;
+   return true;
+}
+
+void
+kk_cmd_pre_render_end(struct kk_cmd_buffer *cmd)
+{
+   assert(cmd->metal.pre_render_active);
+   cmd->metal.pre_render_active = false;
+}
+
+mtl_compute_encoder *
+cs_get_compute_no_query_flush(struct kk_cmd_buffer *cmd)
+{
+   if (cmd->metal.pre_render_active)
+      return cmd->metal.pre_render_compute;
+
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
       struct kk_device *dev = kk_cmd_buffer_device(cmd);
@@ -448,6 +620,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 
    if (cmd->metal.compute == NULL) {
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+      cmd->metal.cmd_buf_used = true;
       kk_ts_run_end(cmd);
       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
       kk_encoder_update_debug(cmd, cmd->metal.compute);
@@ -464,6 +637,16 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
    assert(cmd->barrier.pending.before == 0u);
 
    return cmd->metal.compute;
+}
+
+mtl_compute_encoder *
+cs_get_compute(struct kk_cmd_buffer *cmd)
+{
+   if (cmd->metal.pre_render_active)
+      return cmd->metal.pre_render_compute;
+
+   kk_cmd_flush_query_barrier(cmd, false);
+   return cs_get_compute_no_query_flush(cmd);
 }
 
 static void
@@ -532,6 +715,7 @@ kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd)
          n++;
       mtl_command_resolve_counter_heap(cmd->metal.cmd_buf, r[i].heap,
                                        r[i].index, n, r[i].dst_addr);
+      cmd->metal.cmd_buf_used = true;
       i += n;
    }
 
@@ -566,6 +750,8 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    assert(cmd->metal.render == NULL);
+
+   kk_cmd_flush_query_barrier(cmd, false);
 
    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
    after_stages &= enabled_stages;
@@ -775,8 +961,20 @@ flush_post_render_writes(struct kk_cmd_buffer *cmd)
 
    assert(cmd->metal.render == NULL);
 
-   util_dynarray_foreach(&cmd->post_render_writes, struct libkk_imm_write, w) {
+   uint32_t write_count = util_dynarray_num_elements(&cmd->post_render_writes,
+                                                     struct libkk_imm_write);
+   if (write_count == 1) {
+      struct libkk_imm_write *w = util_dynarray_element(
+         &cmd->post_render_writes, struct libkk_imm_write, 0);
       libkk_write_u32(cmd, kk_grid_1d(1), true, (uint64_t)w->address, w->value);
+   } else if (write_count > 1) {
+      struct kk_ptr writes_gpu =
+         kk_pool_upload(cmd, cmd->post_render_writes.data,
+                        write_count * sizeof(struct libkk_imm_write), 8u);
+      if (likely(writes_gpu.gpu)) {
+         libkk_write_u32_array(cmd, kk_grid_1d(write_count), true,
+                               writes_gpu.gpu);
+      }
    }
 
    util_dynarray_clear(&cmd->post_render_writes);
@@ -789,6 +987,21 @@ cs_end(struct kk_cmd_buffer *cmd)
 
    /* Render first as it may open a compute encoder for post render writes. */
    if (cmd->metal.render) {
+      if (cmd->metal.pre_render_compute) {
+         mtl_barrier_after_stages(cmd->metal.pre_render_compute,
+                                  MTL_STAGE_DISPATCH,
+                                  MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH,
+                                  MTL_VISIBILITY_OPTION_DEVICE);
+         mtl_end_encoding(cmd->metal.pre_render_compute);
+         mtl_release(cmd->metal.pre_render_compute);
+         cmd->metal.pre_render_compute = NULL;
+         mtl_end_command_buffer(cmd->metal.pre_render_cb);
+         util_dynarray_append(&cmd->metal.done_bufs,
+                              cmd->metal.pre_render_cb);
+         cmd->metal.pre_render_cb = NULL;
+         cmd->metal.pre_render_active = false;
+      }
+
       end_encoder(cmd, cmd->metal.render);
       cmd->metal.render = NULL;
 
@@ -798,6 +1011,7 @@ cs_end(struct kk_cmd_buffer *cmd)
    }
 
    if (cmd->metal.compute) {
+      kk_cmd_flush_query_barrier(cmd, true);
       end_encoder(cmd, cmd->metal.compute);
       cmd->metal.compute = NULL;
    }
@@ -914,6 +1128,7 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs_end(cmd);
          cs_start_render(cmd);
       } else {
+         cmd->state.gfx.render.seen_barrier = true;
          /* Metal doesn't require a barrier for framebuffer fetch.
           * So if the barrier was just for that, we can drop it.
           * Metal allows only the pre-raster stages for `afterStages` in
@@ -1262,13 +1477,21 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
 
-   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+   mtl_compute_encoder *encoder =
+      (idx == LIBKK_COPY_QUERIES || idx == LIBKK_COPY_QUERIES_ARRAY ||
+       idx == LIBKK_RESET_QUERY)
+         ? cs_get_compute_no_query_flush(cmd)
+         : cs_get_compute(cmd);
 
    struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
    if (unlikely(!data_gpu.gpu))
       return;
 
-   mtl_set_address(cmd->argument_table, data_gpu.gpu, 0u);
+   mtl_argument_table *arg_table = cmd->metal.pre_render_active
+                                      ? cmd->metal.pre_render_arg_table
+                                      : cmd->argument_table;
+
+   mtl_set_address(arg_table, data_gpu.gpu, 0u);
    mtl_compute_set_pipeline_state(encoder, prog->pipeline);
 
    struct mtl_size local_size = {
@@ -1283,10 +1506,12 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
       mtl_dispatch_threadgroups_with_indirect_buffer(encoder, grid.addr,
                                                      local_size);
 
-   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
+   if (!cmd->metal.pre_render_active) {
+      kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 
-   /* Rebind the existing root. */
-   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+      /* Rebind the existing root. */
+      mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+   }
 }
 
 void
@@ -1561,9 +1786,11 @@ kk_CmdBeginDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer,
       mtl_encoder_push_debug_group(cmd->metal.render, pLabelInfo->pLabelName);
    else if (cmd->metal.compute)
       mtl_encoder_push_debug_group(cmd->metal.compute, pLabelInfo->pLabelName);
-   else
+   else {
       mtl_command_buffer_push_debug_group(cmd->metal.cmd_buf,
                                           pLabelInfo->pLabelName);
+      cmd->metal.cmd_buf_debug_depth++;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1576,8 +1803,10 @@ kk_CmdEndDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer)
       mtl_encoder_pop_debug_group(cmd->metal.render);
    else if (cmd->metal.compute)
       mtl_encoder_pop_debug_group(cmd->metal.compute);
-   else
+   else if (cmd->metal.cmd_buf_debug_depth > 0u) {
       mtl_command_buffer_pop_debug_group(cmd->metal.cmd_buf);
+      cmd->metal.cmd_buf_debug_depth--;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
