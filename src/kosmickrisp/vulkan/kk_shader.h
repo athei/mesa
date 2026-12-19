@@ -156,6 +156,8 @@ struct kk_pipeline_handles {
 struct msl_compile_data {
    char *code;
    char *entrypoint_name;
+   uint32_t code_size;
+   uint32_t uncompressed_size;
 };
 
 struct kk_shader {

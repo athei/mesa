@@ -34,6 +34,10 @@
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_pipeline.h"
 
+#ifdef HAVE_ZLIB
+#include <zlib.h>
+#endif
+
 static const nir_shader_compiler_options *
 kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs)
@@ -211,6 +215,7 @@ enum kk_feature_key {
    KK_FEAT_SAMPLER_MINMAX = BITFIELD_BIT(3),
    KK_FEAT_SPARSE_RESIDENCY = BITFIELD_BIT(4),
    KK_FEAT_NON_SEAMLESS_CUBE = BITFIELD_BIT(5),
+   KK_FEAT_PIPELINE_STATISTICS_QUERY = BITFIELD_BIT(6),
 };
 
 static enum kk_feature_key
@@ -231,6 +236,8 @@ kk_make_feature_key(const struct vk_features *feats,
       key |= KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED;
    if (feats->nonSeamlessCubeMap)
       key |= KK_FEAT_NON_SEAMLESS_CUBE;
+   if (feats->pipelineStatisticsQuery)
+      key |= KK_FEAT_PIPELINE_STATISTICS_QUERY;
    return key;
 }
 
@@ -1373,6 +1380,75 @@ kk_msl_free(struct msl_compile_data *data)
 {
    ralloc_free((void *)data->entrypoint_name);
    ralloc_free((void *)data->code);
+   memset(data, 0, sizeof(*data));
+}
+
+static void
+kk_msl_store(const char *msl, struct msl_compile_data *data)
+{
+   size_t raw_len = strlen(msl) + 1;
+   assert(raw_len <= UINT32_MAX);
+
+#ifdef HAVE_ZLIB
+   if (raw_len > 64) {
+      uLongf bound = compressBound(raw_len);
+      uint8_t *tmp = malloc(bound);
+      if (tmp != NULL) {
+         uLongf dest_len = bound;
+         int ret = compress2(tmp, &dest_len, (const Bytef *)msl, raw_len,
+                             Z_DEFAULT_COMPRESSION);
+         if (ret == Z_OK && dest_len < raw_len && dest_len <= UINT32_MAX) {
+            data->code = ralloc_array(NULL, char, dest_len);
+            if (data->code != NULL) {
+               memcpy(data->code, tmp, dest_len);
+               data->code_size = dest_len;
+               data->uncompressed_size = raw_len;
+               free(tmp);
+               return;
+            }
+         }
+         free(tmp);
+      }
+   }
+#endif
+
+   data->code = ralloc_array(NULL, char, raw_len);
+   if (data->code != NULL) {
+      memcpy(data->code, msl, raw_len);
+      data->code_size = raw_len;
+      data->uncompressed_size = 0;
+   }
+}
+
+static const char *
+kk_msl_decompress(const struct msl_compile_data *data, bool *allocated)
+{
+   *allocated = false;
+   if (data->code == NULL || data->code_size == 0)
+      return NULL;
+
+   if (data->uncompressed_size == 0)
+      return data->code;
+
+#ifdef HAVE_ZLIB
+   char *out = malloc(data->uncompressed_size);
+   if (out == NULL)
+      return NULL;
+
+   uLongf dest_len = data->uncompressed_size;
+   int ret = uncompress((Bytef *)out, &dest_len, (const Bytef *)data->code,
+                        data->code_size);
+   if (ret != Z_OK || dest_len != data->uncompressed_size ||
+       out[data->uncompressed_size - 1] != '\0') {
+      free(out);
+      return NULL;
+   }
+
+   *allocated = true;
+   return out;
+#else
+   return NULL;
+#endif
 }
 
 static void
@@ -1413,15 +1489,11 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
 
       /* Serialization data. */
       u_foreach_bit(i, shader->info.vs.additional_stages_bits) {
-         struct msl_compile_data *data = &shader->msl_data[i];
-         ralloc_free((void *)data->entrypoint_name);
-         ralloc_free((void *)data->code);
+         kk_msl_free(&shader->msl_data[i]);
       }
    }
 
-   struct msl_compile_data *data = &shader->msl_data[shader->info.stage];
-   ralloc_free((void *)data->entrypoint_name);
-   ralloc_free((void *)data->code);
+   kk_msl_free(&shader->msl_data[shader->info.stage]);
 
    kk_msl_free(&shader->gs_main);
    kk_msl_free(&shader->gs_count);
@@ -1825,10 +1897,13 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    }
 
    /* nir_to_msl returns its string buffer at the capacity it doubled to, up to
-    * twice the text. The text lives as long as the pipeline, so keep a copy at
-    * its length: a realloc to the smaller size need not give memory back. */
+    * twice the text. The text lives as long as the pipeline and is serialized
+    * into pipeline caches, so store it compressed when zlib is available. */
    char *msl = nir_to_msl(nir, &translate_options);
-   data->code = ralloc_strdup(NULL, msl);
+   if (KK_DEBUG(MSL))
+      mesa_logi("%s\n", msl);
+
+   kk_msl_store(msl, data);
    ralloc_free(msl);
    const char *entrypoint_name = nir_shader_get_entrypoint(nir)->function->name;
 
@@ -1837,9 +1912,6 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
     */
    ralloc_steal(NULL, (void *)entrypoint_name);
    data->entrypoint_name = (char *)entrypoint_name;
-
-   if (KK_DEBUG(MSL))
-      mesa_logi("%s\n", data->code);
 
    ralloc_free(nir);
 }
@@ -2031,7 +2103,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
                false);
    }
 
-   if (stage == MESA_SHADER_FRAGMENT) {
+   if (stage == MESA_SHADER_FRAGMENT &&
+       dev->vk.enabled_features.pipelineStatisticsQuery) {
       nir_shader *counted = nir_shader_clone(NULL, nir);
       kk_nir_count_fs_invocations(counted);
       kk_compile_msl(pdev, counted, stage, state, &shader->fs_stats,
@@ -2152,9 +2225,16 @@ kk_compile_compute_pipeline(struct kk_device *device,
 {
    struct kk_physical_device *pdev = kk_device_physical(device);
 
+   bool code_alloc = false;
+   const char *code = kk_msl_decompress(data, &code_alloc);
+   if (code == NULL)
+      return VK_ERROR_INVALID_SHADER_NV;
+
    mtl_library *library = mtl_new_library(
-      device->mtl_compiler_handle, data->code, pdev->info.msl_version,
+      device->mtl_compiler_handle, code, pdev->info.msl_version,
       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, false);
+   if (code_alloc)
+      free((void *)code);
    if (library == NULL)
       return VK_ERROR_INVALID_SHADER_NV;
 
@@ -2417,9 +2497,15 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
       raster_stages ? util_last_bit(raster_stages) - 1u : MESA_SHADER_VERTEX;
    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
    /* The vertex function's position is [[invariant]] */
+   bool vs_alloc = false;
+   const char *vs_code = kk_msl_decompress(vs_data, &vs_alloc);
+   if (vs_code == NULL)
+      return NULL;
    mtl_library *vertex_library = mtl_new_library(
-      device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
+      device->mtl_compiler_handle, vs_code, pdev->info.msl_version,
       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, true);
+   if (vs_alloc)
+      free((void *)vs_code);
    if (vertex_library == NULL)
       return NULL;
 
@@ -2427,9 +2513,15 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
       mtl_new_library_function_descriptor(vertex_library,
                                           vs_data->entrypoint_name);
 
+   bool fs_alloc = false;
+   const char *fs_code = kk_msl_decompress(fs_data, &fs_alloc);
+   if (fs_code == NULL)
+      goto destroy_vertex;
    mtl_library *fragment_library = mtl_new_library(
-      device->mtl_compiler_handle, fs_data->code, pdev->info.msl_version,
+      device->mtl_compiler_handle, fs_code, pdev->info.msl_version,
       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, false);
+   if (fs_alloc)
+      free((void *)fs_code);
    if (fragment_library == NULL)
       goto destroy_vertex;
    mtl_function_descriptor *fragment_function =
@@ -3282,13 +3374,15 @@ kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
 {
    const char *entrypoint_name =
       data->entrypoint_name ? data->entrypoint_name : "";
-   const char *code = data->code ? data->code : "";
    uint32_t entrypoint_length = strlen(entrypoint_name) + 1;
-   uint32_t code_length = strlen(code) + 1;
+   uint32_t code_size = data->code ? data->code_size : 0;
+   uint32_t uncompressed_size = code_size ? data->uncompressed_size : 0;
    blob_write_uint32(blob, entrypoint_length);
-   blob_write_uint32(blob, code_length);
+   blob_write_uint32(blob, code_size);
+   blob_write_uint32(blob, uncompressed_size);
    blob_write_bytes(blob, entrypoint_name, entrypoint_length);
-   blob_write_bytes(blob, code, code_length);
+   if (code_size > 0)
+      blob_write_bytes(blob, data->code, code_size);
 }
 
 static bool
@@ -3322,20 +3416,46 @@ static VkResult
 kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
 {
    const uint32_t entrypoint_length = blob_read_uint32(blob);
-   const uint32_t code_length = blob_read_uint32(blob);
+   const uint32_t code_size = blob_read_uint32(blob);
+   const uint32_t uncompressed_size = blob_read_uint32(blob);
+   if (blob->overrun)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   size_t remaining = blob->end - blob->current;
+   if (entrypoint_length == 0 || entrypoint_length > remaining ||
+       code_size > remaining - entrypoint_length)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   if (uncompressed_size > 0) {
+#ifdef HAVE_ZLIB
+      if (code_size == 0)
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+#else
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+#endif
+   }
+
    data->entrypoint_name = ralloc_array(NULL, char, entrypoint_length);
    if (data->entrypoint_name == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   data->code = ralloc_array(NULL, char, code_length);
-   if (data->code == NULL)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
    blob_copy_bytes(blob, (void *)data->entrypoint_name, entrypoint_length);
-   blob_copy_bytes(blob, (void *)data->code, code_length);
-
-   if (blob->overrun)
+   if (blob->overrun || data->entrypoint_name[entrypoint_length - 1] != '\0')
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   if (code_size > 0) {
+      data->code = ralloc_array(NULL, char, code_size);
+      if (data->code == NULL)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+      blob_copy_bytes(blob, (void *)data->code, code_size);
+      if (blob->overrun ||
+          (uncompressed_size == 0 && data->code[code_size - 1] != '\0'))
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
+
+   data->code_size = code_size;
+   data->uncompressed_size = uncompressed_size;
 
    return VK_SUCCESS;
 }
@@ -3350,7 +3470,7 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
 
    struct kk_shader_info info;
    blob_copy_bytes(blob, &info, sizeof(info));
-   if (blob->overrun)
+   if (blob->overrun || info.stage >= MESA_SHADER_STAGES)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    struct kk_shader *shader = vk_shader_zalloc(
@@ -3358,11 +3478,12 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    if (shader == NULL)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   shader->info = info;
+
    VkResult result = kk_msl_deserialize(blob, &shader->msl_data[info.stage]);
    if (result != VK_SUCCESS)
       goto fail;
 
-   shader->info = info;
    kk_device_lock_atomic64(dev, shader->info.atomic64_locked);
 
    if (shader->info.stage == MESA_SHADER_VERTEX) {
