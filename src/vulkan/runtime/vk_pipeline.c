@@ -1849,7 +1849,7 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
             vk_pipeline_precomp_shader_get_nir(stage->precomp, nir_options);
          if (nir == NULL) {
             for (uint32_t j = compile_info->partition[p]; j < i; j++)
-               ralloc_free(infos[i].nir);
+               ralloc_free(infos[j].nir);
 
             return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
