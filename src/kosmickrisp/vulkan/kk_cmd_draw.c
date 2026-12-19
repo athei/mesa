@@ -1194,7 +1194,7 @@ kk_heap(struct kk_cmd_buffer *cmd)
                                      MTL_STAGE_DISPATCH,
                                      MTL_VISIBILITY_OPTION_DEVICE);
 
-      enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+      enum mtl_stages used_stages = mtl_compute_used_stages(enc);
       if (used_stages & MTL_STAGE_DISPATCH)
          mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
                                           MTL_STAGE_DISPATCH,
@@ -1952,9 +1952,11 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* Intra-encoder barrier in case there's more pre-draw compute work after
     * this. */
-   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH,
-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   if (!cmd->metal.pre_render_active || mesa_prim_has_adjacency(data->prim)) {
+      mtl_barrier_after_encoder_stages(cs_get_compute(cmd), MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
 
    return true;
 }
@@ -1999,9 +2001,11 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* Intra-encoder barrier in case there's more pre-draw compute work after
     * this. */
-   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH,
-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   if (!cmd->metal.pre_render_active) {
+      mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
 
    return true;
 }
@@ -2300,9 +2304,11 @@ kk_unroll_provoking(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* Intra-encoder barrier in case there's more pre-draw compute work after
     * this. */
-   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH,
-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   if (!cmd->metal.pre_render_active) {
+      mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
    return true;
 }
 
@@ -3031,8 +3037,20 @@ kk_draw_flushed(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    bool fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
 
    bool draw_requires_unroll = requires_unroll(cmd, data);
-   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
-       geom) {
+   bool needs_adjacency_unroll =
+      (!geom || kk_gs_is_passthrough(cmd)) &&
+      mesa_prim_has_adjacency(data->prim);
+   bool use_pre_render =
+      cmd->metal.render != NULL &&
+      (draw_requires_unroll || needs_adjacency_unroll) &&
+      !tess && !geom && !draw_was_predicated &&
+      !cmd->state.stats.active &&
+      !cmd->state.gfx.render.seen_barrier &&
+      kk_cmd_pre_render_begin(cmd);
+
+   if (!use_pre_render &&
+       (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
+        geom)) {
       /* Do a barrier here because the vertex shader is now executed as a
        * compute shader or relies on work that comes from a compute shader.
        * We want to avoid emitting MTL_STAGE_DISPATCH for regular
@@ -3065,16 +3083,23 @@ kk_draw_flushed(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
       bool unrolled = kk_draw_uses_provoking_ids(cmd, data)
                          ? kk_unroll_provoking(cmd, data)
                          : kk_unroll_geometry(cmd, data);
-      if (!unrolled)
+      if (!unrolled) {
+         if (use_pre_render)
+            kk_cmd_pre_render_end(cmd);
          return;
+      }
    }
 
-   if ((!geom || kk_gs_is_passthrough(cmd)) &&
-       mesa_prim_has_adjacency(data->prim) && !kk_unroll_adjacency(cmd, data))
+   if (needs_adjacency_unroll && !kk_unroll_adjacency(cmd, data)) {
+      if (use_pre_render)
+         kk_cmd_pre_render_end(cmd);
       return;
+   }
 
-   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) ||
-       draw_was_predicated) {
+   if (use_pre_render) {
+      kk_cmd_pre_render_end(cmd);
+   } else if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) ||
+              draw_was_predicated) {
       /* Make the unrolled geometry or the indirect command visible to the
        * vertex stage. Do this even when TESS/GS is active because that might
        * execute as a Metal VS. */

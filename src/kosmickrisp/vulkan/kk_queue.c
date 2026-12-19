@@ -141,8 +141,30 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
    mtl_commit_options *options = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(options, callback, user_data);
 
-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
-                            options);
+   uint32_t done_count =
+      util_dynarray_num_elements(&cmd->metal.done_bufs, mtl_command_buffer *);
+   if (done_count == 0u) {
+      mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
+                               options);
+   } else {
+      uint32_t total = done_count + 1u;
+      mtl_command_buffer *stack_bufs[16];
+      mtl_command_buffer **bufs =
+         total <= ARRAY_SIZE(stack_bufs)
+            ? stack_bufs
+            : malloc(total * sizeof(mtl_command_buffer *));
+      if (bufs) {
+         memcpy(bufs, cmd->metal.done_bufs.data,
+                done_count * sizeof(mtl_command_buffer *));
+         bufs[done_count] = cmd->metal.cmd_buf;
+         mtl_command_queue_commit(queue->mtl_handle, bufs, total, options);
+         if (bufs != stack_bufs)
+            free(bufs);
+      } else {
+         mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
+                                  options);
+      }
+   }
    mtl_release(options);
 }
 
@@ -181,13 +203,20 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
       goto release;
 
    /* The drawable is not part of the recorded commands. */
-   if (cmd->drawable)
+   if (cmd->drawable) {
+      mtl_retain(cmd->drawable);
+      rerecord->drawable = cmd->drawable;
       mtl_command_buffer_use_drawable_residency(rerecord->metal.cmd_buf,
                                                 cmd->drawable);
+   }
    vk_cmd_queue_execute(&cmd->vk.cmd_queue, rerecord_handle,
                         &dev->vk.dispatch_table);
 
    result = kk_EndCommandBuffer(rerecord_handle);
+   if (rerecord->drawable) {
+      mtl_release(rerecord->drawable);
+      rerecord->drawable = NULL;
+   }
    if (result != VK_SUCCESS)
       goto release;
 

@@ -92,6 +92,9 @@ kk_encode_drawable_present(VkCommandBuffer vk_cmd, void *drawable)
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, vk_cmd);
    mtl_retain(drawable);
    cmd->drawable = drawable;
+   util_dynarray_foreach(&cmd->metal.done_bufs, mtl_command_buffer *, cb) {
+      mtl_command_buffer_use_drawable_residency(*cb, drawable);
+   }
    mtl_command_buffer_use_drawable_residency(cmd->metal.cmd_buf, drawable);
 }
 
