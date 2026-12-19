@@ -31,6 +31,7 @@ struct zink_query_pool {
    unsigned num_results;
    unsigned last_range;
    unsigned refcount;
+   bool reset_on_create;
    /* ids below last_range no query uses any more, handed out again before
     * last_range grows (zink_batch_recycle_queries)
     */
@@ -250,15 +251,24 @@ pool_has_room(const struct zink_query_pool *pool)
 }
 
 static unsigned
-pool_get_query_id(struct zink_query_pool *pool)
+pool_get_query_id(struct zink_screen *screen, struct zink_query_pool *pool, bool *needs_reset)
 {
-   if (util_dynarray_contains(&pool->free_ids, unsigned))
-      return util_dynarray_pop(&pool->free_ids, unsigned);
+   if (util_dynarray_contains(&pool->free_ids, unsigned)) {
+      unsigned id = util_dynarray_pop(&pool->free_ids, unsigned);
+      if (screen->info.have_vulkan12 && screen->info.feats12.hostQueryReset) {
+         VKSCR(ResetQueryPool)(screen->dev, pool->query_pool, id, 1);
+         *needs_reset = false;
+      } else {
+         *needs_reset = true;
+      }
+      return id;
+   }
+   *needs_reset = !pool->reset_on_create;
    return pool->last_range++;
 }
 
 static struct zink_query_pool *
-find_or_allocate_qp(struct zink_context *ctx, struct zink_query *q, unsigned idx, bool *vkq_needs_reset)
+find_or_allocate_qp(struct zink_context *ctx, struct zink_query *q, unsigned idx)
 {
    VkQueryPipelineStatisticFlags pipeline_stats = 0;
    /* one Vulkan query counts for all of them: begin_stats_queries */
@@ -295,7 +305,7 @@ find_or_allocate_qp(struct zink_context *ctx, struct zink_query *q, unsigned idx
    pool_create.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
    if (screen->info.have_KHR_maintenance9) {
       pool_create.flags = VK_QUERY_POOL_CREATE_RESET_BIT_KHR;
-      *vkq_needs_reset = false;
+      new_pool->reset_on_create = true;
    }
    pool_create.queryType = vk_query_type;
    pool_create.queryCount = NUM_QUERIES;
@@ -312,6 +322,11 @@ find_or_allocate_qp(struct zink_context *ctx, struct zink_query *q, unsigned idx
    }
    ctx->query_pool_failed = false;
    new_pool->num_results = pool_create.queryCount;
+   if (!new_pool->reset_on_create && screen->info.have_vulkan12 &&
+       screen->info.feats12.hostQueryReset) {
+      VKSCR(ResetQueryPool)(screen->dev, new_pool->query_pool, 0, new_pool->num_results);
+      new_pool->reset_on_create = true;
+   }
 
    list_addtail(&new_pool->list, &ctx->query_pools);
    return new_pool;
@@ -666,7 +681,8 @@ query_pool_get_range(struct zink_context *ctx, struct zink_query *q)
          vkq->refcount++;
          vkq->pool->refcount++;
       } else {
-         struct zink_query_pool *pool = find_or_allocate_qp(ctx, q, pool_idx, &vkq_needs_reset);
+         struct zink_screen *screen = zink_screen(ctx->base.screen);
+         struct zink_query_pool *pool = find_or_allocate_qp(ctx, q, pool_idx);
          if (!pool) {
             drop_failed_start(ctx, q, start, new_stats_query);
             return false;
@@ -680,10 +696,10 @@ query_pool_get_range(struct zink_context *ctx, struct zink_query *q)
 
          pool->refcount++;
          vkq->refcount = 1;
-         vkq->needs_reset = vkq_needs_reset;
          vkq->pool = pool;
          vkq->started = false;
-         vkq->query_id = pool_get_query_id(pool);
+         vkq->query_id = pool_get_query_id(screen, pool, &vkq_needs_reset);
+         vkq->needs_reset = vkq_needs_reset;
          if (is_stats_query(q) && pool_idx == 0) {
             ctx->curr_stats_query = vkq;
             new_stats_query = vkq;
@@ -989,9 +1005,9 @@ copy_pool_results_to_buffer(struct zink_context *ctx, struct zink_query *query, 
 
    zink_batch_no_rp(ctx);
    /* if it's a single query that doesn't need special handling, we can copy it and be done */
-   zink_batch_reference_resource_rw(ctx, res, true);
    zink_resource_disable_unordered(res, true);
    zink_resource_buffer_transfer_dst_barrier(ctx, res, offset, result_size);
+   zink_batch_reference_resource_rw(ctx, res, true);
    util_range_add(&res->base.b, &res->valid_buffer_range, offset, offset + result_size);
    assert(query_id < NUM_QUERIES);
    ctx->bs->has_work = true;
