@@ -134,12 +134,11 @@ emit_local_vars(struct nir_to_msl_ctx *ctx, nir_shader *shader)
             shader->info.shared_size);
    }
    if (shader->scratch_size) {
-      /* KK_WORKAROUND_1 */
-      if (ctx->disabled_workarounds & BITFIELD64_BIT(1)) {
-         P_IND(ctx, "uchar scratch[%d];\n", shader->scratch_size);
-      } else {
-         P_IND(ctx, "uchar scratch[%d] = {0};\n", shader->scratch_size);
-      }
+      /* A load of a private variable nothing wrote gives an undefined value
+       * in SPIR-V, but reading an uninitialized array is undefined behavior
+       * in MSL, and the Metal compiler can drop the exit of a bounded loop
+       * that compares against such a value. */
+      P_IND(ctx, "uchar scratch[%d] = {0};\n", shader->scratch_size);
    }
 }
 
