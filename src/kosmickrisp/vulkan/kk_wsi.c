@@ -92,6 +92,11 @@ kk_encode_drawable_present(VkCommandBuffer vk_cmd, void *drawable)
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, vk_cmd);
    mtl_retain(drawable);
    cmd->drawable = drawable;
+   /* Right after vkBeginCommandBuffer (wsi_common_metal.c): no Metal command
+    * buffer was split off yet, and the later ones take the residency in
+    * cs_start_render. */
+   assert(!util_dynarray_num_elements(&cmd->metal.done_bufs,
+                                      mtl_command_buffer *));
    mtl_command_buffer_use_drawable_residency(cmd->metal.cmd_buf, drawable);
 }
 

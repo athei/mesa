@@ -60,6 +60,9 @@ struct kk_queue {
     * the next one. Guarded by mutex, since a long wait on another thread
     * prints them. */
    struct kk_queue_waits waits;
+   /* The Metal command buffers of the commit being made, in commit order
+    * (kk_queue_gather_cmd_bufs). Submits to a queue are serialized. */
+   struct util_dynarray commit_bufs;
    mtx_t mutex;
    struct u_cnd_monotonic cond;
 };
