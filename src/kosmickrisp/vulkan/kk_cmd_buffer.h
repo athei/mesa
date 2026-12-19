@@ -156,6 +156,7 @@ struct kk_rendering_state {
    bool write_available;
    bool ds_write_available;
    bool storage_write_available;
+   bool seen_barrier;
    bool sample_locations_enable;
    uint32_t sample_locations_count;
    VkSampleLocationEXT sample_locations[KK_MAX_SAMPLES];
@@ -323,7 +324,40 @@ struct kk_cmd_buffer {
       mtl_command_buffer *cmd_buf;
       mtl_render_encoder *render;
       mtl_compute_encoder *compute;
+      /* Metal command buffers ended before cmd_buf, in commit order: the
+       * command buffer a render pass split off (cs_start_render) and the
+       * pre-render command buffer of each render encoder. */
+      struct util_dynarray done_bufs;
+      /* cmd_buf has encoded work */
+      bool cmd_buf_used;
+      /* Debug groups pushed on cmd_buf itself, outside an encoder */
+      uint32_t cmd_buf_debug_depth;
+      /* The render encoder is the first work of cmd_buf, so a pre-render
+       * command buffer committed before cmd_buf runs before the render
+       * encoder and after all earlier work. */
+      bool render_cb_fresh;
+      /* A draw of the render encoder reads geometry heap data that compute
+       * work before the encoder wrote, so the pre-render command buffer must
+       * not reset the heap (kk_draw_flushed). */
+      bool render_heap_read;
+      /* Upper bound of the geometry heap bytes the pre-render command buffer
+       * of the render encoder allocates */
+      uint64_t pre_render_heap_B;
+      /* Compute work that a draw of the render encoder needs before it, such
+       * as the unroll of a list with primitive restart, goes into a Metal
+       * command buffer of its own that is committed before cmd_buf, so the
+       * render encoder does not end for it. */
+      mtl_command_allocator *pre_render_allocator;
+      mtl_command_buffer *pre_render_cb;
+      mtl_compute_encoder *pre_render_compute;
+      mtl_argument_table *pre_render_arg_table;
+      bool pre_render_active;
    } metal;
+   /* A draw inside a render pass needed compute work before it. From then on
+    * each render pass starts a new Metal command buffer, so its draws can use
+    * a pre-render command buffer. Kept across resets: zink and other
+    * layered drivers record into the same command buffers again. */
+   bool wants_pre_render;
    /* Pending timestamp resolves (struct kk_ts_resolve) and fills (struct
     * kk_ts_fill). */
    struct util_dynarray ts_resolves;
@@ -451,6 +485,8 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
 mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
 mtl_compute_encoder *cs_get_compute_no_query_flush(struct kk_cmd_buffer *cmd);
+bool kk_cmd_pre_render_begin(struct kk_cmd_buffer *cmd);
+void kk_cmd_pre_render_end(struct kk_cmd_buffer *cmd);
 void kk_cmd_flush_query_copies(struct kk_cmd_buffer *cmd);
 void kk_cmd_flush_query_barrier(struct kk_cmd_buffer *cmd, bool ending_encoder);
 void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
