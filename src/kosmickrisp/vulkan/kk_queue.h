@@ -17,6 +17,7 @@
 #include "vk_queue.h"
 
 #include "c11/threads.h"
+#include "util/list.h"
 
 struct kk_queue {
    struct vk_queue vk;
@@ -30,6 +31,13 @@ struct kk_queue {
    struct util_dynarray free_cmd_buffers;
    uint32_t commits_in_flight;
    uint32_t work_in_flight;
+   /* struct kk_commit_data of the command buffers committed to Metal whose
+    * feedback has not come yet, oldest first, and of finished ones to reuse.
+    */
+   struct list_head commits;
+   struct list_head free_commits;
+   /* Uptime of the last commit feedback, 0 before the first. */
+   uint64_t last_completion_ns;
    mtx_t mutex;
    cnd_t cond;
 };
@@ -45,6 +53,8 @@ VkResult kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
                        uint32_t index_in_family);
 
 void kk_queue_wait_for_idle(struct kk_queue *queue);
+
+VkResult kk_queue_check_timeout(struct kk_queue *queue);
 
 void kk_queue_finish(struct kk_device *dev, struct kk_queue *queue);
 

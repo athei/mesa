@@ -299,6 +299,16 @@ kk_get_timestamp(struct vk_device *device, uint64_t *timestamp)
    return VK_SUCCESS;
 }
 
+static VkResult
+kk_check_status(struct vk_device *device)
+{
+   struct kk_device *dev = container_of(device, struct kk_device, vk);
+
+   if (!dev->has_queue)
+      return VK_SUCCESS;
+   return kk_queue_check_timeout(&dev->queue);
+}
+
 void
 kk_device_lock_atomic64(struct kk_device *dev, uint32_t classes)
 {
@@ -306,7 +316,9 @@ kk_device_lock_atomic64(struct kk_device *dev, uint32_t classes)
       return;
 
    simple_mtx_lock(&dev->atomic64.lock);
-   if (dev->has_queue)
+   /* A lost device runs no further submit, and the work of one that timed
+    * out may never end. */
+   if (dev->has_queue && !vk_device_is_lost_no_report(&dev->vk))
       kk_queue_wait_for_idle(&dev->queue);
    uint32_t *flags = dev->atomic64.bo->cpu;
    u_foreach_bit(c, classes)
@@ -373,6 +385,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;
    dev->vk.get_timestamp = kk_get_timestamp;
+   dev->vk.check_status = kk_check_status;
    kk_device_init_timestamps(dev);
 
    /* Create a new Metal pipeline compiler for the device */
@@ -492,6 +505,9 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       mtl_stop_gpu_capture();
    }
 
+   /* Metal 4 command buffers do not retain their resources, so the work must
+    * end before they are freed. After a command buffer timed out, this lasts
+    * until the work ends or the process exits. */
    if (dev->has_queue)
       kk_queue_wait_for_idle(&dev->queue);
 
