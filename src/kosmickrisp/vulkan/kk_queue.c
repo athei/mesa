@@ -22,18 +22,82 @@
 #include "vk_cmd_queue.h"
 #include "vk_common_entrypoints.h"
 
+#include "util/ralloc.h"
+
+#include <inttypes.h>
+#include <time.h>
+
+/* A command buffer committed to the Metal queue, from its commit until its
+ * feedback. */
 struct kk_commit_data {
+   struct list_head link;
    struct kk_queue *queue;
+   /* The queue's re-recorded copy, or NULL for the application's own. */
    struct kk_cmd_buffer *cmd;
+   uint64_t commit_ns;
+   struct kk_queue_waits waits;
 };
+
+/* A Metal 4 queue lets a compute dispatch that does not end run on with no
+ * error (120 s measured), and the event signals committed after it do not
+ * run, so every wait on them would hang. A command buffer that has not
+ * completed this long after it could start marks the device lost instead.
+ * Metal has no call that cancels it; it runs until the process exits.
+ *
+ * The time counts from the later of its Metal commit and the previous
+ * command buffer's completion, so a backlog of command buffers that each
+ * finish in time does not add up. A submit the runtime holds back until the
+ * values it waits for are pending is not committed and does not age, and a
+ * committed command buffer only waits for work committed before it and for
+ * its drawable. It does age while other GPU work keeps it from running: a
+ * compute dispatch that does not end on another queue of the process also
+ * loses this device once this command buffer has waited behind it this
+ * long. The clock is the uptime, which stops while the Mac sleeps, so work
+ * committed before a sleep does not time out on wake.
+ */
+#define KK_COMMIT_TIMEOUT_S 10u
+
+uint64_t
+kk_queue_uptime_ns(void)
+{
+   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
 
 void
 kk_queue_wait_for_idle(struct kk_queue *queue)
 {
    mtx_lock(&queue->mutex);
    while (queue->work_in_flight > 0u)
-      cnd_wait(&queue->cond, &queue->mutex);
+      u_cnd_monotonic_wait(&queue->cond, &queue->mutex);
    mtx_unlock(&queue->mutex);
+}
+
+VkResult
+kk_queue_wait_for_idle_or_lost(struct kk_queue *queue)
+{
+   /* Nothing signals the condition when the device is lost, and the status
+    * check is what loses it after a timeout. */
+   const uint64_t slice_ns = 100000000ull;
+   struct kk_device *dev = kk_queue_device(queue);
+
+   for (;;) {
+      VkResult result = vk_device_check_status(&dev->vk);
+      if (result != VK_SUCCESS)
+         return result;
+
+      const uint64_t deadline = os_time_get_nano() + slice_ns;
+      const struct timespec ts = {
+         .tv_sec = deadline / 1000000000ull,
+         .tv_nsec = deadline % 1000000000ull,
+      };
+      mtx_lock(&queue->mutex);
+      if (queue->work_in_flight > 0u)
+         u_cnd_monotonic_timedwait(&queue->cond, &queue->mutex, &ts);
+      const bool idle = queue->work_in_flight == 0u;
+      mtx_unlock(&queue->mutex);
+      if (idle)
+         return VK_SUCCESS;
+   }
 }
 
 static void
@@ -41,7 +105,7 @@ kk_queue_work_done_locked(struct kk_queue *queue)
 {
    assert(queue->work_in_flight > 0u);
    if (--queue->work_in_flight == 0u)
-      cnd_broadcast(&queue->cond);
+      u_cnd_monotonic_broadcast(&queue->cond);
 }
 
 static void
@@ -52,17 +116,188 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
    util_dynarray_append(&queue->free_cmd_buffers, &cmd->vk);
 }
 
+static void
+kk_queue_waits_release(struct kk_queue_waits *waits)
+{
+   for (uint32_t i = 0u; i < waits->count; i++)
+      mtl_release(waits->events[i].event);
+   waits->count = 0u;
+   waits->omitted = 0u;
+   waits->drawable = false;
+}
+
+static void
+kk_queue_waits_add(struct kk_queue_waits *waits, mtl_shared_event *event,
+                   uint64_t value)
+{
+   for (uint32_t i = 0u; i < waits->count; i++) {
+      if (waits->events[i].event == event) {
+         waits->events[i].value = MAX2(waits->events[i].value, value);
+         return;
+      }
+   }
+
+   /* Submits without a command buffer can add waits with no commit to take
+    * them. Those met by now hold nothing back. */
+   if (waits->count == KK_QUEUE_MAX_WAITS) {
+      uint32_t kept = 0u;
+      for (uint32_t i = 0u; i < waits->count; i++) {
+         if (mtl_shared_event_get_signaled_value(waits->events[i].event) >=
+             waits->events[i].value)
+            mtl_release(waits->events[i].event);
+         else
+            waits->events[kept++] = waits->events[i];
+      }
+      waits->count = kept;
+      if (kept == KK_QUEUE_MAX_WAITS) {
+         waits->omitted++;
+         return;
+      }
+   }
+
+   waits->events[waits->count].event = mtl_retain(event);
+   waits->events[waits->count].value = value;
+   waits->count++;
+}
+
+/* Records a commit about to be made; NULL when out of memory. */
+static struct kk_commit_data *
+kk_queue_begin_commit_locked(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
+{
+   struct kk_device *dev = kk_queue_device(queue);
+   struct kk_commit_data *commit;
+
+   if (!list_is_empty(&queue->free_commits)) {
+      commit =
+         list_first_entry(&queue->free_commits, struct kk_commit_data, link);
+      list_del(&commit->link);
+   } else {
+      commit = vk_alloc(&dev->vk.alloc, sizeof(*commit), 8,
+                        VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (commit == NULL)
+         return NULL;
+   }
+
+   commit->queue = queue;
+   commit->cmd = cmd;
+   commit->commit_ns = kk_queue_uptime_ns();
+   /* The references to the events move with them. */
+   commit->waits = queue->waits;
+   queue->waits.count = 0u;
+   queue->waits.omitted = 0u;
+   queue->waits.drawable = false;
+   list_addtail(&commit->link, &queue->commits);
+   queue->work_in_flight++;
+   return commit;
+}
+
+static void
+kk_queue_end_commit_locked(struct kk_queue *queue,
+                           struct kk_commit_data *commit)
+{
+   /* Only the oldest one's completion lets the next one start; a later one
+    * that completes first must not reset the clock of a stuck oldest one. */
+   if (list_first_entry(&queue->commits, struct kk_commit_data, link) == commit)
+      queue->last_completion_ns = kk_queue_uptime_ns();
+   list_del(&commit->link);
+   kk_queue_waits_release(&commit->waits);
+   list_add(&commit->link, &queue->free_commits);
+   kk_queue_work_done_locked(queue);
+}
+
+static void
+kk_queue_append_waits(char **text, const struct kk_queue_waits *waits)
+{
+   for (uint32_t i = 0u; i < waits->count; i++)
+      ralloc_asprintf_append(
+         text, "%s event %p value %" PRIu64 " (signaled %" PRIu64 ")",
+         i ? "," : "", waits->events[i].event, waits->events[i].value,
+         mtl_shared_event_get_signaled_value(waits->events[i].event));
+   if (waits->omitted)
+      ralloc_asprintf_append(text, ", %u more events", waits->omitted);
+   if (waits->drawable)
+      ralloc_asprintf_append(text, "%s a drawable", waits->count ? "," : "");
+   else if (waits->count == 0u)
+      ralloc_asprintf_append(text, " none");
+}
+
+char *
+kk_queue_describe(struct kk_queue *queue)
+{
+   mtx_lock(&queue->mutex);
+   char *text = ralloc_asprintf(
+      NULL, "command buffers outstanding: %u, waits since the last commit:",
+      queue->work_in_flight);
+   if (text != NULL)
+      kk_queue_append_waits(&text, &queue->waits);
+   mtx_unlock(&queue->mutex);
+   return text;
+}
+
+/* Says how old a command buffer is and what the queue had to wait for before
+ * it. An event below its value holds it back; when each has its value, the
+ * drawable, if any, or Metal does, or its work does not end. The caller frees
+ * the string, which is NULL when out of memory. */
+static char *
+kk_queue_describe_commit_locked(struct kk_queue *queue,
+                                const struct kk_commit_data *commit,
+                                uint64_t now_ns)
+{
+   char *text = ralloc_asprintf(
+      NULL, "committed %.1f s ago, command buffers outstanding: %u, waits:",
+      (double)(now_ns - commit->commit_ns) / 1e9, queue->work_in_flight);
+
+   if (text != NULL)
+      kk_queue_append_waits(&text, &commit->waits);
+   return text;
+}
+
+VkResult
+kk_queue_check_timeout(struct kk_queue *queue)
+{
+   bool timed_out = false;
+   char *what = NULL;
+
+   mtx_lock(&queue->mutex);
+   if (!list_is_empty(&queue->commits)) {
+      struct kk_commit_data *oldest =
+         list_first_entry(&queue->commits, struct kk_commit_data, link);
+      const uint64_t start_ns =
+         MAX2(oldest->commit_ns, queue->last_completion_ns);
+      const uint64_t now_ns = kk_queue_uptime_ns();
+
+      timed_out = now_ns - start_ns >= KK_COMMIT_TIMEOUT_S * 1000000000ull;
+      if (timed_out)
+         what = kk_queue_describe_commit_locked(queue, oldest, now_ns);
+   }
+   mtx_unlock(&queue->mutex);
+
+   if (!timed_out)
+      return VK_SUCCESS;
+
+   VkResult result = kk_device_set_lost(
+      kk_queue_device(queue),
+      "A command buffer did not complete within %u s; its GPU work keeps "
+      "running until the process exits (%s)",
+      KK_COMMIT_TIMEOUT_S, what ? what : "out of memory");
+   ralloc_free(what);
+   return result;
+}
+
 /* Marks the device lost. The Vulkan runtime logs the reason only in a debug
  * build or for a debug callback, so it also goes to the standard error, for
  * the first loss of the device. */
 VkResult
 kk_device_set_lost(struct kk_device *dev, const char *format, ...)
 {
-   char message[512];
+   /* Holds KK_QUEUE_MAX_WAITS waits (kk_queue_describe_commit_locked). */
+   char message[2048];
    va_list args;
 
-   /* the device is lost already, which a later reason does not change */
-   if (p_atomic_read(&dev->lost_logged))
+   /* The device is lost already, which a later reason does not change. This
+    * reads the runtime's flag, not lost_logged: check_status callers assert
+    * that the device is lost when this returns VK_ERROR_DEVICE_LOST. */
+   if (vk_device_is_lost_no_report(&dev->vk))
       return VK_ERROR_DEVICE_LOST;
    va_start(args, format);
    vsnprintf(message, sizeof(message), format, args);
@@ -91,12 +326,14 @@ check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
 static void
 commit_callback(struct mtl_feedback_data *data)
 {
-   struct kk_device *dev = (struct kk_device *)data->user_data;
-   check_device_lost(dev, data);
+   struct kk_commit_data *commit = (struct kk_commit_data *)data->user_data;
+   struct kk_queue *queue = commit->queue;
 
-   mtx_lock(&dev->queue.mutex);
-   kk_queue_work_done_locked(&dev->queue);
-   mtx_unlock(&dev->queue.mutex);
+   check_device_lost(kk_queue_device(queue), data);
+
+   mtx_lock(&queue->mutex);
+   kk_queue_end_commit_locked(queue, commit);
+   mtx_unlock(&queue->mutex);
 }
 
 static void
@@ -113,15 +350,14 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
    mtx_lock(&queue->mutex);
 
    kk_queue_release_cmd_buffer_locked(queue, commit->cmd);
-   vk_free(&dev->vk.alloc, commit);
 
    assert(queue->commits_in_flight > 0u);
    if (--queue->commits_in_flight == 0u) {
       kk_ResetCommandPool(kk_device_to_handle(dev),
                           kk_cmd_pool_to_handle(queue->cmd_pool), 0u);
-      cnd_broadcast(&queue->cond);
+      u_cnd_monotonic_broadcast(&queue->cond);
    }
-   kk_queue_work_done_locked(queue);
+   kk_queue_end_commit_locked(queue, commit);
 
    mtx_unlock(&queue->mutex);
 }
@@ -194,20 +430,16 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
    if (!kk_cmd_buffer_has_work(rerecord))
       goto release;
 
-   struct kk_commit_data *commit = vk_alloc(&dev->vk.alloc, sizeof(*commit), 8,
-                                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   /* Need to ensure the new buffers allocated at record are resident. */
+   kk_device_make_resources_resident(dev);
+
+   struct kk_commit_data *commit =
+      kk_queue_begin_commit_locked(queue, rerecord);
    if (commit == NULL) {
       result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto release;
    }
-   commit->queue = queue;
-   commit->cmd = rerecord;
-
-   /* Need to ensure the new buffers allocated at record are resident. */
-   kk_device_make_resources_resident(dev);
-
    queue->commits_in_flight++;
-   queue->work_in_flight++;
    kk_queue_commit(queue, rerecord, rerecord_commit_callback, commit);
 
    mtx_unlock(&queue->mutex);
@@ -492,7 +724,12 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       return VK_ERROR_DEVICE_LOST;
 
    simple_mtx_lock(&dev->atomic64.lock);
-   VkResult result = kk_queue_submit_locked(queue, submit);
+   /* Under the lock, since kk_device_lock_atomic64 can hold it until the
+    * device is lost. It then leaves the flags of the 64-bit atomics alone, so
+    * the shaders it was called for must not run. */
+   VkResult result = vk_device_check_status(&dev->vk);
+   if (result == VK_SUCCESS)
+      result = kk_queue_submit_locked(queue, submit);
    simple_mtx_unlock(&dev->atomic64.lock);
    return result;
 }
@@ -508,6 +745,17 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
       struct kk_sync_timeline *sync =
          container_of(wait->sync, struct kk_sync_timeline, base);
       mtl_wait_for_event(queue->mtl_handle, sync->mtl_handle, wait->wait_value);
+   }
+
+   if (submit->wait_count > 0u) {
+      mtx_lock(&queue->mutex);
+      for (uint32_t i = 0u; i < submit->wait_count; i++) {
+         struct kk_sync_timeline *sync = container_of(
+            submit->waits[i].sync, struct kk_sync_timeline, base);
+         kk_queue_waits_add(&queue->waits, sync->mtl_handle,
+                            submit->waits[i].wait_value);
+      }
+      mtx_unlock(&queue->mutex);
    }
 
    /* Ensure any changes to residency are propagated before we submit any
@@ -533,6 +781,9 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
       if (cmd_buffer->drawable) {
          mtl_command_queue_wait_for_drawable(queue->mtl_handle,
                                              cmd_buffer->drawable);
+         mtx_lock(&queue->mutex);
+         queue->waits.drawable = true;
+         mtx_unlock(&queue->mutex);
       }
 
       /* Metal's command buffers are one time use, re-record multiple
@@ -543,9 +794,12 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
             return result;
       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
          mtx_lock(&queue->mutex);
-         queue->work_in_flight++;
+         struct kk_commit_data *commit =
+            kk_queue_begin_commit_locked(queue, NULL);
          mtx_unlock(&queue->mutex);
-         kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
+         if (commit == NULL)
+            return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+         kk_queue_commit(queue, cmd_buffer, commit_callback, commit);
       }
 
       cmd_buffer->submitted = true;
@@ -620,8 +874,12 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
    queue->free_cmd_buffers = UTIL_DYNARRAY_INIT;
    queue->commits_in_flight = 0u;
    queue->work_in_flight = 0u;
+   queue->last_completion_ns = 0u;
+   memset(&queue->waits, 0, sizeof(queue->waits));
+   list_inithead(&queue->commits);
+   list_inithead(&queue->free_commits);
    mtx_init(&queue->mutex, mtx_plain);
-   cnd_init(&queue->cond);
+   u_cnd_monotonic_init(&queue->cond);
 
    queue->mtl_handle = mtl_new_command_queue(dev->mtl_handle);
    mtl_command_queue_add_residency_set(queue->mtl_handle,
@@ -635,7 +893,10 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
 void
 kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
 {
-   /* There may be in-flight command buffers, wait for them to finish. */
+   /* There may be in-flight command buffers, wait for them to finish. Metal 4
+    * command buffers do not retain their resources, so this waits even when
+    * a command buffer timed out: then it lasts until the work ends or the
+    * process exits. */
    kk_queue_wait_for_idle(queue);
 
    mtl_command_queue_remove_residency_set(queue->mtl_handle,
@@ -645,7 +906,12 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
    kk_DestroyCommandPool(kk_device_to_handle(dev),
                          kk_cmd_pool_to_handle(queue->cmd_pool), NULL);
    util_dynarray_fini(&queue->free_cmd_buffers);
-   cnd_destroy(&queue->cond);
+   kk_queue_waits_release(&queue->waits);
+   assert(list_is_empty(&queue->commits));
+   list_for_each_entry_safe(struct kk_commit_data, commit, &queue->free_commits,
+                            link)
+      vk_free(&dev->vk.alloc, commit);
+   u_cnd_monotonic_destroy(&queue->cond);
    mtx_destroy(&queue->mutex);
 
    vk_queue_finish(&queue->vk);

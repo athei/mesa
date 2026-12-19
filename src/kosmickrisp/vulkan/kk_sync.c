@@ -12,6 +12,14 @@
 
 #include "vk_sync_binary.h"
 
+#include "util/log.h"
+
+#include <inttypes.h>
+
+/* A wait this long is reported once per device. The application may mean it,
+ * so it changes nothing else. */
+#define KK_LONG_WAIT_S 10u
+
 void
 kk_sync_timeline_set_pending(struct kk_sync_timeline *timeline, uint64_t value)
 {
@@ -77,6 +85,29 @@ kk_timeline_get_value(struct vk_device *device, struct vk_sync *sync,
    return VK_SUCCESS;
 }
 
+/* Says what a wait that has lasted KK_LONG_WAIT_S waits for, once per device
+ * and flag. A pending value at or above the waited one means that the signal
+ * was committed and the queue has not run it, and the queue's own waits say
+ * whether an event holds it back; one below it, that nothing committed or
+ * signaled by the host reaches the value. */
+static void
+kk_timeline_report_long_wait(struct kk_device *dev, uint32_t *logged,
+                             const char *what,
+                             struct kk_sync_timeline *timeline,
+                             uint64_t wait_value, uint64_t pending_value)
+{
+   if (p_atomic_read(logged) || p_atomic_xchg(logged, 1))
+      return;
+
+   char *queue = dev->has_queue ? kk_queue_describe(&dev->queue) : NULL;
+   mesa_logw("%s has lasted %u s: event %p value %" PRIu64
+             " (signaled %" PRIu64 ", pending %" PRIu64 "), %s",
+             what, KK_LONG_WAIT_S, timeline->mtl_handle, wait_value,
+             mtl_shared_event_get_signaled_value(timeline->mtl_handle),
+             pending_value, queue ? queue : "queue state unknown");
+   ralloc_free(queue);
+}
+
 static VkResult
 kk_timeline_wait_pending(struct vk_device *device,
                          struct kk_sync_timeline *timeline,
@@ -84,20 +115,30 @@ kk_timeline_wait_pending(struct vk_device *device,
 {
    /* Wake up now and then so that a lost device ends the wait. */
    const uint64_t slice_ns = 100000000ull;
+   struct kk_device *dev = container_of(device, struct kk_device, vk);
+   uint64_t start_ns = 0u;
    VkResult result = VK_SUCCESS;
 
    mtx_lock(&timeline->pending_mutex);
    while (timeline->pending_value < wait_value) {
-      if (vk_device_is_lost(device)) {
-         result = VK_ERROR_DEVICE_LOST;
+      result = vk_device_check_status(device);
+      if (result != VK_SUCCESS)
          break;
-      }
 
       const uint64_t now = os_time_get_nano();
       if (now >= abs_timeout_ns) {
          result = VK_TIMEOUT;
          break;
       }
+
+      const uint64_t uptime_ns = kk_queue_uptime_ns();
+      if (start_ns == 0u)
+         start_ns = uptime_ns;
+      else if (uptime_ns - start_ns >= KK_LONG_WAIT_S * 1000000000ull)
+         kk_timeline_report_long_wait(
+            dev, &dev->long_wait_pending_logged,
+            "A wait for a semaphore signal to be submitted", timeline,
+            wait_value, timeline->pending_value);
 
       const uint64_t deadline = MIN2(abs_timeout_ns, now + slice_ns);
       const struct timespec ts = {
@@ -140,20 +181,39 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
       timeout_ms =
          (rel_timeout_ns / 1000000) + (rel_timeout_ns % 1000000 ? 1 : 0);
    }
+   /* Each slice also checks the device, which loses it when a command buffer
+    * has run too long (kk_queue_check_timeout). */
    const uint64_t slice_ms = 100u;
+   struct kk_device *dev = container_of(device, struct kk_device, vk);
+   uint64_t start_ns = 0u;
    for (;;) {
       const uint64_t wait_ms = MIN2(timeout_ms, slice_ms);
       if (mtl_shared_event_wait_until_signaled_value(timeline->mtl_handle,
                                                      wait_value, wait_ms))
          return VK_SUCCESS;
 
-      if (vk_device_is_lost(device))
-         return VK_ERROR_DEVICE_LOST;
+      VkResult status = vk_device_check_status(device);
+      if (status != VK_SUCCESS)
+         return status;
 
       if (timeout_ms != OS_TIMEOUT_INFINITE) {
          if (timeout_ms <= slice_ms)
             return VK_TIMEOUT;
          timeout_ms -= wait_ms;
+      }
+
+      /* The uptime is first read here, so a poll and a wait that ends within
+       * a slice do not read it. */
+      const uint64_t uptime_ns = kk_queue_uptime_ns();
+      if (start_ns == 0u) {
+         start_ns = uptime_ns - wait_ms * 1000000ull;
+      } else if (uptime_ns - start_ns >= KK_LONG_WAIT_S * 1000000000ull) {
+         mtx_lock(&timeline->pending_mutex);
+         const uint64_t pending_value = timeline->pending_value;
+         mtx_unlock(&timeline->pending_mutex);
+         kk_timeline_report_long_wait(dev, &dev->long_wait_logged,
+                                      "A wait for a semaphore", timeline,
+                                      wait_value, pending_value);
       }
    }
 }
