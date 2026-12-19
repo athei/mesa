@@ -77,16 +77,11 @@ libkk_fill_u64(global uint64_t *dst, global uint64_t *src)
    dst[cl_global_id.x] = *src;
 }
 
-KERNEL(1)
-libkk_copy_queries(global uint32_t *availability, global uint64_t *results,
-                   global uint16_t *oq_index, uint64_t dst_addr,
-                   uint64_t dst_stride, uint32_t first_query,
-                   VkQueryResultFlagBits flags, uint16_t reports_per_query)
+static inline void
+copy_single_query(global uint32_t *availability, global uint64_t *results,
+                  global uint16_t *oq_index, uint64_t dst, uint32_t query,
+                  VkQueryResultFlagBits flags, uint16_t reports_per_query)
 {
-   uint index = cl_group_id.x;
-   uint64_t dst = dst_addr + (((uint64_t)index) * dst_stride);
-   uint32_t query = first_query + index;
-
    bool available;
    if (availability)
       available = availability[query];
@@ -108,6 +103,29 @@ libkk_copy_queries(global uint32_t *availability, global uint64_t *results,
    if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
       vk_write_query(dst, reports_per_query, flags, available);
    }
+}
+
+KERNEL(1)
+libkk_copy_queries(global uint32_t *availability, global uint64_t *results,
+                   global uint16_t *oq_index, uint64_t dst_addr,
+                   uint64_t dst_stride, uint32_t first_query,
+                   VkQueryResultFlagBits flags, uint16_t reports_per_query)
+{
+   uint index = cl_group_id.x;
+   uint64_t dst = dst_addr + (((uint64_t)index) * dst_stride);
+   uint32_t query = first_query + index;
+
+   copy_single_query(availability, results, oq_index, dst, query, flags,
+                     reports_per_query);
+}
+
+KERNEL(1)
+libkk_copy_queries_array(global struct libkk_copy_query_entry *entries)
+{
+   global struct libkk_copy_query_entry *e = &entries[cl_global_id.x];
+   copy_single_query(e->availability, e->results, e->oq_index, e->dst_addr,
+                     e->query, (VkQueryResultFlagBits)e->flags,
+                     e->reports_per_query);
 }
 
 static void

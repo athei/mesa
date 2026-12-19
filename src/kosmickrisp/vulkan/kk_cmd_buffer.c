@@ -61,11 +61,15 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->large_bos);
    util_dynarray_clear(&cmd->post_render_writes);
    util_dynarray_clear(&cmd->post_render_stats);
+   util_dynarray_clear(&cmd->pending_query_copies);
    util_dynarray_clear(&cmd->ts_resolves);
    util_dynarray_clear(&cmd->ts_fills);
    util_dynarray_clear(&cmd->ts_stage_map);
    cmd->ts_shared.heap = NULL;
    cmd->ts_written = false;
+   cmd->query_barrier.op = KK_QUERY_OP_NONE;
+   cmd->query_barrier.synced_stages = 0u;
+   cmd->query_barrier.post_stages = 0u;
    kk_timestamp_entries_release(dev, &cmd->ts_entries);
    kk_icbs_release(dev, &cmd->icbs);
 }
@@ -142,6 +146,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->post_render_stats);
+   util_dynarray_fini(&cmd->pending_query_copies);
    util_dynarray_fini(&cmd->ts_resolves);
    util_dynarray_fini(&cmd->ts_fills);
    util_dynarray_fini(&cmd->ts_stage_map);
@@ -183,6 +188,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->icbs = UTIL_DYNARRAY_INIT;
    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
    cmd->post_render_stats = UTIL_DYNARRAY_INIT;
+   cmd->pending_query_copies = UTIL_DYNARRAY_INIT;
 
    {
       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
@@ -422,8 +428,71 @@ cs_get_render(struct kk_cmd_buffer *cmd)
    return cmd->metal.render;
 }
 
+void
+kk_cmd_flush_query_copies(struct kk_cmd_buffer *cmd)
+{
+   uint32_t copy_count = util_dynarray_num_elements(
+      &cmd->pending_query_copies, struct libkk_copy_query_entry);
+   if (copy_count == 0)
+      return;
+
+   cmd->query_barrier.encoding = true;
+   if (copy_count == 1) {
+      struct libkk_copy_query_entry *e = util_dynarray_element(
+         &cmd->pending_query_copies, struct libkk_copy_query_entry, 0);
+      struct libkk_copy_queries_args args = {
+         .availability = e->availability,
+         .results = e->results,
+         .oq_index = e->oq_index,
+         .dst_addr = e->dst_addr,
+         .dst_stride = 0u,
+         .first_query = e->query,
+         .flags = e->flags,
+         .reports_per_query = e->reports_per_query,
+      };
+      util_dynarray_clear(&cmd->pending_query_copies);
+      libkk_copy_queries_struct(cmd, kk_grid_1d(1), false, args);
+   } else {
+      struct kk_ptr copies_gpu =
+         kk_pool_upload(cmd, cmd->pending_query_copies.data,
+                        copy_count * sizeof(struct libkk_copy_query_entry), 8u);
+      util_dynarray_clear(&cmd->pending_query_copies);
+      if (likely(copies_gpu.gpu)) {
+         libkk_copy_queries_array(cmd, kk_grid_1d(copy_count), false,
+                                  copies_gpu.gpu);
+      }
+   }
+   cmd->query_barrier.encoding = false;
+}
+
+void
+kk_cmd_flush_query_barrier(struct kk_cmd_buffer *cmd, bool ending_encoder)
+{
+   if (cmd->query_barrier.op == KK_QUERY_OP_NONE)
+      return;
+
+   kk_cmd_flush_query_copies(cmd);
+
+   if (cmd->metal.compute && cmd->query_barrier.post_stages) {
+      enum mtl_stages post_stages = cmd->query_barrier.post_stages;
+      if (!ending_encoder && (post_stages & MTL_STAGES_ALL_COMPUTE_ENCODER)) {
+         mtl_barrier_after_encoder_stages(
+            cmd->metal.compute, MTL_STAGE_DISPATCH,
+            post_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      }
+      mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                               post_stages,
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+
+   cmd->query_barrier.op = KK_QUERY_OP_NONE;
+   cmd->query_barrier.synced_stages = 0u;
+   cmd->query_barrier.post_stages = 0u;
+}
+
 mtl_compute_encoder *
-cs_get_compute(struct kk_cmd_buffer *cmd)
+cs_get_compute_no_query_flush(struct kk_cmd_buffer *cmd)
 {
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
@@ -464,6 +533,13 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
    assert(cmd->barrier.pending.before == 0u);
 
    return cmd->metal.compute;
+}
+
+mtl_compute_encoder *
+cs_get_compute(struct kk_cmd_buffer *cmd)
+{
+   kk_cmd_flush_query_barrier(cmd, false);
+   return cs_get_compute_no_query_flush(cmd);
 }
 
 static void
@@ -566,6 +642,8 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    assert(cmd->metal.render == NULL);
+
+   kk_cmd_flush_query_barrier(cmd, false);
 
    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
    after_stages &= enabled_stages;
@@ -775,8 +853,20 @@ flush_post_render_writes(struct kk_cmd_buffer *cmd)
 
    assert(cmd->metal.render == NULL);
 
-   util_dynarray_foreach(&cmd->post_render_writes, struct libkk_imm_write, w) {
+   uint32_t write_count = util_dynarray_num_elements(&cmd->post_render_writes,
+                                                     struct libkk_imm_write);
+   if (write_count == 1) {
+      struct libkk_imm_write *w = util_dynarray_element(
+         &cmd->post_render_writes, struct libkk_imm_write, 0);
       libkk_write_u32(cmd, kk_grid_1d(1), true, (uint64_t)w->address, w->value);
+   } else if (write_count > 1) {
+      struct kk_ptr writes_gpu =
+         kk_pool_upload(cmd, cmd->post_render_writes.data,
+                        write_count * sizeof(struct libkk_imm_write), 8u);
+      if (likely(writes_gpu.gpu)) {
+         libkk_write_u32_array(cmd, kk_grid_1d(write_count), true,
+                               writes_gpu.gpu);
+      }
    }
 
    util_dynarray_clear(&cmd->post_render_writes);
@@ -798,6 +888,7 @@ cs_end(struct kk_cmd_buffer *cmd)
    }
 
    if (cmd->metal.compute) {
+      kk_cmd_flush_query_barrier(cmd, true);
       end_encoder(cmd, cmd->metal.compute);
       cmd->metal.compute = NULL;
    }
@@ -1262,7 +1353,9 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
 
-   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+   mtl_compute_encoder *encoder = cmd->query_barrier.encoding
+                                     ? cs_get_compute_no_query_flush(cmd)
+                                     : cs_get_compute(cmd);
 
    struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
    if (unlikely(!data_gpu.gpu))
