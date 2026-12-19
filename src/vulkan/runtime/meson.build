@@ -270,6 +270,7 @@ vulkan_runtime_deps = [
   vulkan_lite_runtime_deps,
   idep_nir,
   idep_vtn,
+  dep_zlib,
 ]
 
 if prog_glslang.found()

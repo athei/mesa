@@ -378,6 +378,9 @@ struct kk_cmd_buffer {
    /* Owned large BOs */
    struct util_dynarray large_bos;
 
+   /* Retained Metal render pipeline states bound into this command buffer */
+   struct util_dynarray retained_pipelines;
+
    /* Does the command buffer use the geometry heap? */
    bool uses_heap;
    bool keep_heap;

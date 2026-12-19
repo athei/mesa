@@ -18,6 +18,7 @@
 #include "kosmickrisp/clc/kk_precompiled_shader.h"
 #include "libkk_shaders.h"
 
+#include "util/list.h"
 #include "util/u_dynarray.h"
 #include "util/u_idalloc.h"
 #include "util/vma.h"
@@ -158,6 +159,14 @@ struct kk_device {
        * was bound and said so (kk_descriptor_set.c) */
       uint32_t warned_no_atomic_usage;
    } atomic64;
+
+   struct {
+      simple_mtx_t lock;
+      struct list_head lru;
+      uint32_t count;
+      uint32_t max_count;
+      bool lazy;
+   } render_pipelines;
 };
 
 void kk_device_lock_atomic64(struct kk_device *dev, uint32_t classes);

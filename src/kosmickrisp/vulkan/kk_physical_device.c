@@ -941,7 +941,7 @@ kk_get_device_properties(
       .variableSampleLocations = true,
 
       /* VK_EXT_shader_object */
-      .shaderBinaryVersion = 0,
+      .shaderBinaryVersion = 1,
 
       /* VK_EXT_transform_feedback */
       .maxTransformFeedbackStreams = 4,

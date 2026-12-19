@@ -1123,17 +1123,25 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
    bool fs_stats = kk_stats_fs_counter(cmd) != 0u;
    if (IS_SHADER_DIRTY(VERTEX) || fs_stats != gfx->fs_stats_bound) {
       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-      mtl_render_pipeline_state *render = vs->pipeline.gfx.render;
-      if (fs_stats) {
-         mtl_render_pipeline_state *counted =
-            kk_shader_get_stats_pipeline(device, vs);
-         if (counted)
-            render = counted;
-         else
-            vk_command_buffer_set_error(&cmd->vk,
-                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      mtl_render_pipeline_state *render =
+         kk_shader_get_render_pipeline(device, vs, fs_stats);
+      if (render == NULL && fs_stats) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         render = kk_shader_get_render_pipeline(device, vs, false);
       }
-      mtl_render_set_pipeline_state(enc, render);
+      if (render != NULL) {
+         mtl_render_set_pipeline_state(enc, render);
+         mtl_render_pipeline_state **slot = util_dynarray_grow(
+            &cmd->retained_pipelines, mtl_render_pipeline_state *, 1);
+         if (slot != NULL) {
+            *slot = render;
+         } else {
+            mtl_release(render);
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
       gfx->fs_stats_bound = fs_stats;
       if (gfx->depth_stencil_state)
          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
@@ -2911,7 +2919,7 @@ kk_can_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* The bound pipeline has to support indirect command buffers. Statistics
     * use another pipeline. */
-   if (!dev->icbs.fill || !vs || !vs->pipeline.gfx.render_icb ||
+   if (!dev->icbs.fill || !vs || !p_atomic_read(&vs->pipeline.gfx.render_icb) ||
        cmd->state.stats.active || kk_stats_fs_counter(cmd))
       return false;
 

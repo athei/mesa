@@ -155,6 +155,7 @@ relative_dir = fs.relative_to(meson.global_source_root(), meson.global_build_roo
 kk_deps = [
   idep_nir,
   idep_mesautil,
+  dep_zlib,
   idep_vulkan_runtime,
   idep_vulkan_util,
   idep_vulkan_wsi,
