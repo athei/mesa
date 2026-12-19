@@ -510,6 +510,7 @@ Initialize scratch to avoid issue.
 | Log:
 | 2025-05-14: Workaround implemented and reported to Apple
 | 2025-06-14: Apple reported back saying it is now fixed in macOS 26 Beta (Build 25A5279m)
+| 2026-12-19: Scratch is now zero-initialized on every system, so the workaround is gone: reading uninitialized scratch is undefined behavior in MSL, and the Metal compiler of macOS 27.0.1 can drop the exits of bounded loops that compare against it (mesa#16923)
 
 
 
