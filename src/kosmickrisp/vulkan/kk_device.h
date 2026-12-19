@@ -137,6 +137,11 @@ struct kk_device {
    /* Set once the reason of a lost device went to the standard error */
    uint32_t lost_logged;
 
+   /* Set once a long wait for a semaphore value, and one for its signal to be
+    * submitted, went to the standard error (kk_sync.c) */
+   uint32_t long_wait_logged;
+   uint32_t long_wait_pending_logged;
+
    struct {
       struct kk_bo *bo;
       struct util_vma_heap heap;

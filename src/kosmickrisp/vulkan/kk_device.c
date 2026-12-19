@@ -299,6 +299,16 @@ kk_get_timestamp(struct vk_device *device, uint64_t *timestamp)
    return VK_SUCCESS;
 }
 
+static VkResult
+kk_check_status(struct vk_device *device)
+{
+   struct kk_device *dev = container_of(device, struct kk_device, vk);
+
+   if (!dev->has_queue)
+      return VK_SUCCESS;
+   return kk_queue_check_timeout(&dev->queue);
+}
+
 void
 kk_device_lock_atomic64(struct kk_device *dev, uint32_t classes)
 {
@@ -306,12 +316,17 @@ kk_device_lock_atomic64(struct kk_device *dev, uint32_t classes)
       return;
 
    simple_mtx_lock(&dev->atomic64.lock);
-   if (dev->has_queue)
-      kk_queue_wait_for_idle(&dev->queue);
-   uint32_t *flags = dev->atomic64.bo->cpu;
-   u_foreach_bit(c, classes)
-      p_atomic_set(&flags[c], 1u);
-   p_atomic_set(&dev->atomic64.locked, dev->atomic64.locked | classes);
+   /* Shaders read the flag before each atomic, so one that changes under
+    * running work mixes atomics with and without the lock on one word. The
+    * work of a lost device can run on for any time. Its flags stay as they
+    * are: kk_queue_submit runs nothing more that would need them. */
+   if (!dev->has_queue ||
+       kk_queue_wait_for_idle_or_lost(&dev->queue) == VK_SUCCESS) {
+      uint32_t *flags = dev->atomic64.bo->cpu;
+      u_foreach_bit(c, classes)
+         p_atomic_set(&flags[c], 1u);
+      p_atomic_set(&dev->atomic64.locked, dev->atomic64.locked | classes);
+   }
    simple_mtx_unlock(&dev->atomic64.lock);
 }
 
@@ -373,6 +388,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;
    dev->vk.get_timestamp = kk_get_timestamp;
+   dev->vk.check_status = kk_check_status;
    kk_device_init_timestamps(dev);
 
    /* Create a new Metal pipeline compiler for the device */
@@ -492,6 +508,9 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       mtl_stop_gpu_capture();
    }
 
+   /* Metal 4 command buffers do not retain their resources, so the work must
+    * end before they are freed. After a command buffer timed out, this lasts
+    * until the work ends or the process exits. */
    if (dev->has_queue)
       kk_queue_wait_for_idle(&dev->queue);
 
