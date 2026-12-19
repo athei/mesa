@@ -47,6 +47,10 @@
 
 #include "util/mesa-blake3.h"
 
+#ifdef HAVE_ZLIB
+#include <zlib.h>
+#endif
+
 struct vk_pipeline_binary {
    struct vk_object_base base;
 
@@ -681,7 +685,10 @@ struct vk_pipeline_precomp_shader {
    uint32_t embedded_sampler_count;
    struct vk_sampler_state *embedded_samplers;
 
-   struct blob nir_blob;
+   /* Serialized NIR, zlib-compressed when nir_uncompressed_size is not 0 */
+   const void *nir_data;
+   size_t nir_size;
+   size_t nir_uncompressed_size;
 };
 
 static struct vk_pipeline_precomp_shader *
@@ -724,13 +731,37 @@ vk_pipeline_precomp_shader_create(struct vk_device *device,
    if (blob.out_of_memory)
       goto fail_blob;
 
+   /* Pipeline caches keep precompiled shaders for as long as they live, so
+    * keep the NIR compressed, in the shader's own allocation instead of a
+    * blob with up to twice its size.
+    */
+   const void *nir_src = blob.data;
+   size_t nir_size = blob.size;
+   size_t nir_uncompressed_size = 0;
+   void *compressed = NULL;
+#ifdef HAVE_ZLIB
+   if (blob.size <= ULONG_MAX) {
+      uLongf compressed_size = compressBound(blob.size);
+      compressed = malloc(compressed_size);
+      if (compressed != NULL &&
+          compress2(compressed, &compressed_size, blob.data, blob.size,
+                    Z_BEST_SPEED) == Z_OK &&
+          compressed_size < blob.size) {
+         nir_src = compressed;
+         nir_size = compressed_size;
+         nir_uncompressed_size = blob.size;
+      }
+   }
+#endif
+
    VK_MULTIALLOC(ma);
    VK_MULTIALLOC_DECL(&ma, struct vk_pipeline_precomp_shader, shader, 1);
    VK_MULTIALLOC_DECL(&ma, struct vk_sampler_state, samplers,
                       embedded_sampler_count);
+   VK_MULTIALLOC_DECL_SIZE(&ma, uint8_t, nir_data, nir_size);
    if (!vk_multialloc_zalloc(&ma, &device->alloc,
                              VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
-      goto fail_blob;
+      goto fail_compressed;
 
    assert(sizeof(shader->cache_key) == key_size);
    memcpy(shader->cache_key, key_data, sizeof(shader->cache_key));
@@ -751,10 +782,18 @@ vk_pipeline_precomp_shader_create(struct vk_device *device,
    for (uint32_t i = 0; i < embedded_sampler_count; i++)
       shader->embedded_samplers[i] = embedded_samplers[i];
 
-   shader->nir_blob = blob;
+   memcpy(nir_data, nir_src, nir_size);
+   shader->nir_data = nir_data;
+   shader->nir_size = nir_size;
+   shader->nir_uncompressed_size = nir_uncompressed_size;
+
+   free(compressed);
+   blob_finish(&blob);
 
    return shader;
 
+fail_compressed:
+   free(compressed);
 fail_blob:
    blob_finish(&blob);
 
@@ -776,8 +815,9 @@ vk_pipeline_precomp_shader_serialize(struct vk_pipeline_cache_object *obj,
    blob_write_bytes(blob, shader->embedded_samplers,
                     shader->embedded_sampler_count *
                     sizeof(*shader->embedded_samplers));
-   blob_write_uint64(blob, shader->nir_blob.size);
-   blob_write_bytes(blob, shader->nir_blob.data, shader->nir_blob.size);
+   blob_write_uint64(blob, shader->nir_uncompressed_size);
+   blob_write_uint64(blob, shader->nir_size);
+   blob_write_bytes(blob, shader->nir_data, shader->nir_size);
 
    return !blob->out_of_memory;
 }
@@ -800,11 +840,13 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
    const struct vk_sampler_state *embedded_samplers =
       blob_read_bytes(blob, embedded_sampler_count * sizeof(*embedded_samplers));
 
+   uint64_t nir_uncompressed_size = blob_read_uint64(blob);
    uint64_t nir_size = blob_read_uint64(blob);
-   if (blob->overrun || nir_size > SIZE_MAX)
+   if (blob->overrun || nir_size == 0 || nir_size > SIZE_MAX ||
+       nir_uncompressed_size > SIZE_MAX)
       return NULL;
 
-   const void *nir_data = blob_read_bytes(blob, nir_size);
+   const void *nir_src = blob_read_bytes(blob, nir_size);
    if (blob->overrun)
       return NULL;
 
@@ -812,6 +854,7 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
    VK_MULTIALLOC_DECL(&ma, struct vk_pipeline_precomp_shader, shader, 1);
    VK_MULTIALLOC_DECL(&ma, struct vk_sampler_state, samplers,
                       embedded_sampler_count);
+   VK_MULTIALLOC_DECL_SIZE(&ma, uint8_t, nir_data, nir_size);
    if (!vk_multialloc_zalloc(&ma, &device->alloc,
                              VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
       return NULL;
@@ -834,18 +877,12 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
    for (uint32_t i = 0; i < embedded_sampler_count; i++)
       shader->embedded_samplers[i] = embedded_samplers[i];
 
-   blob_init(&shader->nir_blob);
-   blob_write_bytes(&shader->nir_blob, nir_data, nir_size);
-   if (shader->nir_blob.out_of_memory)
-      goto fail_cache_obj;
+   memcpy(nir_data, nir_src, nir_size);
+   shader->nir_data = nir_data;
+   shader->nir_size = nir_size;
+   shader->nir_uncompressed_size = nir_uncompressed_size;
 
    return &shader->cache_obj;
-
-fail_cache_obj:
-   vk_pipeline_cache_object_finish(&shader->cache_obj);
-   vk_free(&device->alloc, shader);
-
-   return NULL;
 }
 
 static struct vk_pipeline_cache_object *
@@ -864,7 +901,6 @@ vk_pipeline_precomp_shader_destroy(struct vk_device *device,
    struct vk_pipeline_precomp_shader *shader =
       vk_pipeline_precomp_shader_from_cache_obj(obj);
 
-   blob_finish(&shader->nir_blob);
    vk_pipeline_cache_object_finish(&shader->cache_obj);
    vk_free(&device->alloc, shader);
 }
@@ -873,10 +909,39 @@ static nir_shader *
 vk_pipeline_precomp_shader_get_nir(const struct vk_pipeline_precomp_shader *shader,
                                    const struct nir_shader_compiler_options *nir_options)
 {
+   const void *data = shader->nir_data;
+   size_t size = shader->nir_size;
+   void *uncompressed = NULL;
+   if (shader->nir_uncompressed_size != 0) {
+#ifdef HAVE_ZLIB
+      if (shader->nir_size > ULONG_MAX ||
+          shader->nir_uncompressed_size > ULONG_MAX)
+         return NULL;
+
+      uncompressed = malloc(shader->nir_uncompressed_size);
+      if (uncompressed == NULL)
+         return NULL;
+
+      uLongf uncompressed_size = shader->nir_uncompressed_size;
+      if (uncompress(uncompressed, &uncompressed_size, shader->nir_data,
+                     shader->nir_size) != Z_OK ||
+          uncompressed_size != shader->nir_uncompressed_size) {
+         free(uncompressed);
+         return NULL;
+      }
+
+      data = uncompressed;
+      size = uncompressed_size;
+#else
+      return NULL;
+#endif
+   }
+
    struct blob_reader blob;
-   blob_reader_init(&blob, shader->nir_blob.data, shader->nir_blob.size);
+   blob_reader_init(&blob, data, size);
 
    nir_shader *nir = nir_deserialize(NULL, nir_options, &blob);
+   free(uncompressed);
    if (blob.overrun) {
       ralloc_free(nir);
       return NULL;
@@ -885,8 +950,13 @@ vk_pipeline_precomp_shader_get_nir(const struct vk_pipeline_precomp_shader *shad
    return nir;
 }
 
+/* Precompiled shaders are not serialized into pipeline cache data or the disk
+ * cache: a pipeline whose final shaders are in the cache does not need them.
+ * Pipeline binaries still serialize them with
+ * vk_pipeline_precomp_shader_serialize.
+ */
 static const struct vk_pipeline_cache_object_ops pipeline_precomp_shader_cache_ops = {
-   .serialize = vk_pipeline_precomp_shader_serialize,
+   .serialize = NULL,
    .deserialize = vk_pipeline_precomp_shader_deserialize_cb,
    .destroy = vk_pipeline_precomp_shader_destroy,
 };
@@ -2701,6 +2771,12 @@ vk_create_compute_pipeline(struct vk_device *device,
                                                  &stage, &cache_hit);
       if (result != VK_SUCCESS)
          goto fail_pipeline;
+   }
+
+   /* Nothing reads the precompiled shader of a compute pipeline later */
+   if (stage.precomp != NULL) {
+      vk_pipeline_precomp_shader_unref(device, stage.precomp);
+      stage.precomp = NULL;
    }
 
    pipeline->stage = vk_pipeline_stage_clone(&stage);
