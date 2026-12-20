@@ -1002,8 +1002,12 @@ kk_get_device_properties(
    memcpy(properties->optimalTilingLayoutUUID, instance->driver_build_sha,
           VK_UUID_SIZE);
 
-   /* We're a UMR so we can always map every kind of memory */
-   properties->identicalMemoryTypeRequirements = true;
+   /* We're a UMR so we can always map every kind of memory, but
+    * kk_get_image_memory_requirements drops the DEVICE_LOCAL-only type for
+    * images with HOST_TRANSFER usage.
+    */
+   properties->identicalMemoryTypeRequirements =
+      !instance->drirc.misc.expose_device_local_only_memory_type;
 
    /* VK_EXT_shader_module_identifier */
    STATIC_ASSERT(sizeof(vk_shaderModuleIdentifierAlgorithmUUID) ==
@@ -1279,6 +1283,21 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
       .budget = kk_get_sysmem_heap_budget,
       .used = kk_get_sysmem_heap_used,
    };
+
+   /* Not exposed by default: vkd3d-proton treats the device as UMA only when
+    * every memory type is HOST_VISIBLE. Some applications expect a type that
+    * is not HOST_VISIBLE, or put every resource into small host-visible
+    * blocks when there is none (idTech). The type is backed by the same
+    * Shared heap as the other, since kk_AllocateMemory does not look at the
+    * type index. It comes first because the spec orders a type whose
+    * propertyFlags are a strict subset of another's before it.
+    */
+   if (instance->drirc.misc.expose_device_local_only_memory_type) {
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = sysmem_heap_idx,
+      };
+   }
 
    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
