@@ -25,6 +25,9 @@ def declare_options():
         B("kk_sync_render_passes", False,
           "Prevents overlapping render encoders to work around game bugs",
           c_name="sync_render_passes"),
+        B("kk_expose_device_local_only_memory_type", False,
+          "Expose an extra DEVICE_LOCAL-only memory type on the same heap. Some applications expect memory that is not HOST_VISIBLE, but its presence makes vkd3d-proton treat the device as non-UMA.",
+          c_name="expose_device_local_only_memory_type"),
     ]
     debug_options = []
     features_options = []
