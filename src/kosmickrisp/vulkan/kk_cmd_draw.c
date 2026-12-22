@@ -16,7 +16,6 @@
 #include "kk_format.h"
 #include "kk_icb.h"
 #include "kk_image_view.h"
-#include "kk_instance.h"
 #include "kk_physical_device.h"
 #include "kk_query_pool.h"
 
@@ -466,6 +465,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    /* Rendering with no attachments requires pushing the start of the render
     * pass to first pipeline binding to know sample count. */
    cmd->state.gfx.render_pass_descriptor = pass_descriptor;
+   kk_cmd_order_render_pass(cmd);
    if (!no_framebuffer)
       cs_start_render(cmd);
 
@@ -558,7 +558,6 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                        UNUSED const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-   struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rendering_state *render = &cmd->state.gfx.render;
    bool need_meta_resolve = false;
 
@@ -683,11 +682,18 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
    }
 
+   /* A custom resolve reads attachments that are no targets of its own, also
+    * after a barrier inside it. */
+   if (render->custom_resolve)
+      cmd->barrier.targets_known = false;
+
    bool rendering_to_whole_framebuffer = render->rendering_to_whole_framebuffer;
    memset(render, 0, sizeof(*render));
 
    if (need_meta_resolve) {
       kk_meta_resolve_rendering(cmd, &vk_render);
+      /* It has sampled the attachments, which are no targets of it. */
+      cmd->barrier.targets_known = false;
    }
 
    /* Only the pass that resumes this one can follow, and that one has the
@@ -708,13 +714,6 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
        * We need a barrier in Metal. */
       cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
       cmd->barrier.pending.before |= MTL_STAGE_ALL;
-   }
-
-   struct kk_instance *instance = kk_physical_device_instance(
-      (struct kk_physical_device *)dev->vk.physical);
-   if (instance->drirc.misc.sync_render_passes) {
-      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
-      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
    }
 }
 
@@ -779,6 +778,7 @@ kk_CmdBeginCustomResolveEXT(
 
    kk_CmdEndRendering2KHR(commandBuffer, &end_info);
    kk_CmdBeginRendering(commandBuffer, &rendering_info);
+   render->custom_resolve = true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
