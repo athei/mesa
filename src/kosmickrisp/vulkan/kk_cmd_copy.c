@@ -39,6 +39,28 @@ kk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    }
 }
 
+/* A copy in Metal's blit stage, like kk_CmdCopyBuffer2, and not the runtime's
+ * compute dispatch: Vulkan has this command in the CLEAR stage, but programs
+ * also synchronize it as COPY, which waits for the blit stage only. */
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
+                   VkDeviceSize dstOffset, VkDeviceSize dataSize,
+                   const void *pData)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(kk_buffer, dst, dstBuffer);
+
+   struct kk_ptr src = kk_pool_upload(cmd, pData, dataSize, 4u);
+   if (unlikely(!src.gpu))
+      return;
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
+
+   mtl_copy_from_buffer_to_buffer(
+      cs_get_compute(cmd), src.buffer, src.offset, dst->metal.handle,
+      kk_buffer_mtl_offset(dst, dstOffset), dataSize);
+}
+
 struct kk_buffer_image_copy_info {
    struct mtl_buffer_image_copy mtl_data;
    size_t buffer_slice_size_B;
