@@ -11,3 +11,9 @@ ns_is_os_version_at_least(uint32_t major, uint32_t minor, uint32_t patch)
 {
    return false;
 }
+
+bool
+ns_get_os_build(char *build, size_t size)
+{
+   return false;
+}
