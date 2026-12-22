@@ -85,7 +85,7 @@ struct kk_meta_save {
    struct kk_conditional_rendering_state cond_render;
    struct kk_stats_state stats;
    struct kk_descriptor_set *desc0;
-   struct kk_push_descriptor_set *push_desc0;
+   struct kk_push_descriptor_set push_desc0;
    struct kk_addr_range vb0;
    struct kk_buffer_address desc0_set_addr;
    bool has_push_desc0;
@@ -130,10 +130,12 @@ kk_meta_begin(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
 
    save->vb0 = cmd->state.gfx.vb.addr_range[0];
 
+   /* The meta operation pushes its descriptors into the same object, so save
+    * what the application pushed. */
    save->desc0 = desc->sets[0];
-   save->has_push_desc0 = desc->push[0];
+   save->has_push_desc0 = !save->desc0 && desc->push[0];
    if (save->has_push_desc0)
-      save->push_desc0 = desc->push[0];
+      save->push_desc0 = *desc->push[0];
 
    static_assert(sizeof(save->push) == sizeof(desc->root.push),
                  "Size mismatch for push in meta_save");
@@ -164,7 +166,7 @@ kk_meta_end(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
       desc->set_sizes[0] = save->desc0->size;
       desc->push_dirty &= ~BITFIELD_BIT(0);
    } else if (save->has_push_desc0) {
-      desc->push[0] = save->push_desc0;
+      *desc->push[0] = save->push_desc0;
       desc->push_dirty |= BITFIELD_BIT(0);
    }
 
@@ -721,13 +723,7 @@ kk_ms_copy_band(struct kk_cmd_buffer *cmd, struct kk_image *src,
                 struct kk_image *dst, VkImageAspectFlagBits aspect,
                 const struct kk_ms_copy_band *band)
 {
-   struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
    struct kk_meta_save save;
-
-   /* The read pushes a descriptor. Give it a push set of its own, so that it
-    * leaves the descriptors the application pushed alone. */
-   struct kk_push_descriptor_set *app_push = desc->push[0];
-   desc->push[0] = NULL;
 
    /* The application's barriers cover the stage of Metal's copies, which
     * neither of the two halves runs in. */
@@ -736,13 +732,6 @@ kk_ms_copy_band(struct kk_cmd_buffer *cmd, struct kk_image *src,
                  "meta:copy_multisampled_aspect_read");
    VkResult result = kk_ms_copy_read(cmd, src, aspect, band);
    kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-
-   vk_free(&cmd->vk.pool->alloc, desc->push[0]);
-   desc->push[0] = app_push;
-   if (app_push && !desc->sets[0])
-      desc->push_dirty |= BITFIELD_BIT(0);
-   else
-      desc->push_dirty &= ~BITFIELD_BIT(0);
 
    if (result != VK_SUCCESS)
       return result;
