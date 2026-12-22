@@ -411,6 +411,15 @@ copy_image(struct kk_cmd_buffer *cmd, struct kk_image *src, uint32_t src_index,
    struct kk_image_plane *src_plane = &src->planes[src_index];
    struct kk_image_plane *dst_plane = &dst->planes[dst_index];
 
+   /* Metal does not hold the copy of a multisampled texture back for a queue
+    * barrier with ResourceAlias visibility, not even together with Device. The
+    * barriers of the command buffer have that visibility, so add one with
+    * Device alone. */
+   if (src_plane->layout.sample_count_sa > 1u)
+      mtl_barrier_after_queue_stages(
+         encoder, MTL_STAGE_FRAGMENT | MTL_STAGE_BLIT, MTL_STAGE_BLIT,
+         MTL_VISIBILITY_OPTION_DEVICE);
+
    /* From the Vulkan 1.3.217 spec:
     *
     *    "When copying between compressed and uncompressed formats the
