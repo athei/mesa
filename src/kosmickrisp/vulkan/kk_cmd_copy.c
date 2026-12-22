@@ -185,6 +185,35 @@ kk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    }
 }
 
+/* Alignment of each region in the buffer images are copied through. Metal wants
+ * offsets that are a multiple of the texel or block size, and 16 bytes is the
+ * largest of either. Regions can differ in it, as the depth and the stencil of
+ * an image do. */
+#define KK_COPY_BUFFER_ALIGN_B 16u
+
+/* Format of the data a copy of the given aspects of a plane has in a buffer */
+static enum pipe_format
+get_aspect_format(const struct kk_image_plane *plane,
+                  VkImageAspectFlags aspects)
+{
+   enum pipe_format format = plane->layout.format.pipe;
+   if (aspects == VK_IMAGE_ASPECT_DEPTH_BIT)
+      return util_format_get_depth_only(format);
+   if (aspects == VK_IMAGE_ASPECT_STENCIL_BIT)
+      return PIPE_FORMAT_S8_UINT;
+   return format;
+}
+
+static enum mtl_blit_options
+get_aspect_blit_options(VkImageAspectFlags aspects)
+{
+   if (aspects == VK_IMAGE_ASPECT_DEPTH_BIT)
+      return MTL_BLIT_OPTION_DEPTH_FROM_DEPTH_STENCIL;
+   if (aspects == VK_IMAGE_ASPECT_STENCIL_BIT)
+      return MTL_BLIT_OPTION_STENCIL_FROM_DEPTH_STENCIL;
+   return MTL_BLIT_OPTION_NONE;
+}
+
 /* Copies images by doing a texture->buffer->texture transfer. Returns the new
  * buffer offset for subsequent copies. */
 static size_t
@@ -197,27 +226,10 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
    struct kk_image_plane *dst_plane = &dst->planes[dst_index];
 
    /* Handle depth/stencil for copies to/from compatible color formats */
-   enum pipe_format src_format = src_plane->layout.format.pipe;
-   enum mtl_blit_options src_options = MTL_BLIT_OPTION_NONE;
-   if (region->srcSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) {
-      src_format = util_format_get_depth_only(src_format);
-      src_options = MTL_BLIT_OPTION_DEPTH_FROM_DEPTH_STENCIL;
-   } else if (region->srcSubresource.aspectMask ==
-              VK_IMAGE_ASPECT_STENCIL_BIT) {
-      src_format = PIPE_FORMAT_S8_UINT;
-      src_options = MTL_BLIT_OPTION_STENCIL_FROM_DEPTH_STENCIL;
-   }
-
-   enum pipe_format dst_format = dst_plane->layout.format.pipe;
-   enum mtl_blit_options dst_options = MTL_BLIT_OPTION_NONE;
-   if (region->dstSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) {
-      dst_format = util_format_get_depth_only(dst_format);
-      dst_options = MTL_BLIT_OPTION_DEPTH_FROM_DEPTH_STENCIL;
-   } else if (region->dstSubresource.aspectMask ==
-              VK_IMAGE_ASPECT_STENCIL_BIT) {
-      dst_format = PIPE_FORMAT_S8_UINT;
-      dst_options = MTL_BLIT_OPTION_STENCIL_FROM_DEPTH_STENCIL;
-   }
+   const VkImageAspectFlags src_aspects = region->srcSubresource.aspectMask;
+   const VkImageAspectFlags dst_aspects = region->dstSubresource.aspectMask;
+   enum pipe_format src_format = get_aspect_format(src_plane, src_aspects);
+   enum pipe_format dst_format = get_aspect_format(dst_plane, dst_aspects);
 
    bool is_src_compressed = util_format_is_compressed(src_format);
    bool is_dst_compressed = util_format_is_compressed(dst_format);
@@ -304,7 +316,7 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
       info.mtl_data.image_level = region->srcSubresource.mipLevel;
       info.mtl_data.buffer_offset_B = buffer_offset;
       info.mtl_data.buffer_2d_image_size_B = src_2d_image_size_B;
-      info.mtl_data.options = src_options;
+      info.mtl_data.options = get_aspect_blit_options(src_aspects);
       copy_texture_to_buffer(encoder, src, src_plane, &info.mtl_data);
 
       mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT,
@@ -316,7 +328,7 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
       info.mtl_data.image_slice = dst_slice;
       info.mtl_data.image_level = region->dstSubresource.mipLevel;
       info.mtl_data.buffer_2d_image_size_B = dst_2d_image_size_B;
-      info.mtl_data.options = dst_options;
+      info.mtl_data.options = get_aspect_blit_options(dst_aspects);
       mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
 
       buffer_offset += info.buffer_slice_size_B;
@@ -325,6 +337,15 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
 
    return buffer_offset;
+}
+
+static bool
+copies_all_aspects(const struct kk_image *image, VkImageAspectFlags aspects)
+{
+   const VkImageAspectFlags depth_stencil =
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   return (image->vk.aspects & depth_stencil) != depth_stencil ||
+          aspects == depth_stencil;
 }
 
 static bool
@@ -354,12 +375,31 @@ can_do_image_to_image_copy(struct kk_image *src, uint32_t src_index,
        util_format_is_compressed(src_format))
       return false;
 
+   /* The depth and stencil of a combined format are one Metal texture, and
+    * Metal's image-to-image copy always copies both. Only copies from and to
+    * buffers can select one of them. */
+   if (!copies_all_aspects(src, region->srcSubresource.aspectMask) ||
+       !copies_all_aspects(dst, region->dstSubresource.aspectMask))
+      return false;
+
    if (copy_skips_nonresident_level(src, src_plane,
                                     region->srcSubresource.mipLevel))
       return false;
 
    return src_format == dst_format && src_plane->layout.sample_count_sa ==
                                          dst_plane->layout.sample_count_sa;
+}
+
+/* Metal has no copy between multisampled images and buffers, so one aspect of a
+ * multisampled image takes shaders. */
+static bool
+needs_multisampled_aspect_copy(const struct kk_image *src,
+                               const struct kk_image *dst,
+                               const VkImageCopy2 *region)
+{
+   return src->vk.samples > 1u && src->vk.format == dst->vk.format &&
+          src->vk.samples == dst->vk.samples &&
+          !copies_all_aspects(src, region->srcSubresource.aspectMask);
 }
 
 /* Copies images through Metal's texture->texture copy mechanism */
@@ -442,9 +482,10 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
       if (can_do_image_to_image_copy(src, src_index, dst, dst_index, region))
          copy_image(cmd, src, src_index, dst, dst_index, region);
-      else {
+      else if (!needs_multisampled_aspect_copy(src, dst, region)) {
          struct kk_image_plane *src_plane = &src->planes[src_index];
-         enum pipe_format src_format = src_plane->layout.format.pipe;
+         enum pipe_format src_format =
+            get_aspect_format(src_plane, region->srcSubresource.aspectMask);
          const uint32_t buffer_stride_B =
             util_format_get_stride(src_format, region->extent.width);
          const uint32_t buffer_size_2d_B = util_format_get_2d_size(
@@ -458,14 +499,16 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
                   dst->planes[dst_index].layout.depth_px == 1u
                ? 1u
                : region->extent.depth;
-         buffer_size += (size_t)buffer_size_2d_B * layer_count * depth;
+         buffer_size = align_uintptr(buffer_size, KK_COPY_BUFFER_ALIGN_B) +
+                       (size_t)buffer_size_2d_B * layer_count * depth;
       }
    }
 
    /* Copy source image to buffer then to the destination image for those
     * regions that image to image was not possible. */
    if (buffer_size) {
-      struct kk_ptr buf = kk_pool_alloc(cmd, buffer_size, 8);
+      struct kk_ptr buf =
+         kk_pool_alloc(cmd, buffer_size, KK_COPY_BUFFER_ALIGN_B);
       if (unlikely(!buf.gpu))
          return;
 
@@ -477,10 +520,17 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
          uint8_t dst_index =
             kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
          if (!can_do_image_to_image_copy(src, src_index, dst, dst_index,
-                                         region))
-            buffer_offset =
-               copy_through_buffer(cmd, src, src_index, dst, dst_index,
-                                   buf.buffer, buffer_offset, region);
+                                         region) &&
+             !needs_multisampled_aspect_copy(src, dst, region))
+            buffer_offset = copy_through_buffer(
+               cmd, src, src_index, dst, dst_index, buf.buffer,
+               align_uintptr(buffer_offset, KK_COPY_BUFFER_ALIGN_B), region);
       }
+   }
+
+   for (uint32_t i = 0u; i < pCopyImageInfo->regionCount; ++i) {
+      const VkImageCopy2 *region = &pCopyImageInfo->pRegions[i];
+      if (needs_multisampled_aspect_copy(src, dst, region))
+         kk_meta_copy_multisampled_aspect(cmd, src, dst, region);
    }
 }
