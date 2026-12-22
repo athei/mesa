@@ -2857,6 +2857,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
     * don't go through the preprocess step since we are the ones creating them.
     */
    rename_main_entrypoint(shader);
+   msl_nir_lower_nesting(shader);
 
    struct nir_to_msl_ctx ctx = {
       .shader = shader,
