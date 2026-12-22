@@ -112,12 +112,18 @@ end_recording(struct kk_cmd_buffer *cmd, bool flush_ts_resolves)
                                   enabled_stages,
                                   MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       } else {
-         /* Start a new compute encoder which will flush the pending barrier. */
-         cmd->barrier.pending.after = chained_stages_after;
-         cmd->barrier.pending.before = enabled_stages;
-         cs_get_compute(cmd);
+         cmd->barrier.pending.after |= chained_stages_after;
+         cmd->barrier.pending.before |= enabled_stages;
       }
    }
+
+   /* A barrier that no encoder has followed is still pending, and the command
+    * buffers after this one have to wait for it too. That includes barriers
+    * from a stage to itself, which are in no dependency chain. Start a new
+    * compute encoder, which flushes it. */
+   if ((cmd->barrier.pending.after & enabled_stages) != 0u &&
+       (cmd->barrier.pending.before & enabled_stages) != 0u)
+      cs_get_compute(cmd);
 
    cs_end(cmd);
    /* Timestamp resolves are encoded only from vkEndCommandBuffer, after the
