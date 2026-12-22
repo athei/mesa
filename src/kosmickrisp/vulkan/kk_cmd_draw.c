@@ -222,6 +222,7 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
       kk_clear_common_attachment_description(attachment_descriptor);
    }
+   memset(render->color_formats, 0, sizeof(render->color_formats));
    for (uint32_t i = 0; i < ARRAY_SIZE(render->color_att); i++) {
       struct kk_attachment *color_att = &render->color_att[i];
       const struct kk_image_view *iview = color_att->iview;
@@ -234,6 +235,8 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor,
                                                          logical_index);
+      render->color_formats[logical_index] =
+         kk_get_va_format(iview->planes[0].format)->mtl_pixel_format;
 
       assert(iview->plane_count ==
              1); /* TODO_KOSMICKRISP Handle multiplanar images? */
@@ -1101,18 +1104,23 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
    mtl_render_encoder *enc = cs_get_render(cmd);
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   bool pass_has_depth = gfx->render.depth_att.iview != NULL;
+   bool pass_has_stencil = gfx->render.stencil_att.iview != NULL;
 
    /* Depth/stencil state may be dynamic, handle it as part of the pipeline. */
    if (cmd->state.gfx.is_depth_stencil_dynamic &&
        (IS_DIRTY(DS_DEPTH_TEST_ENABLE) | IS_DIRTY(DS_DEPTH_WRITE_ENABLE) |
         IS_DIRTY(DS_DEPTH_COMPARE_OP) | IS_DIRTY(DS_STENCIL_TEST_ENABLE) |
         IS_DIRTY(DS_STENCIL_OP) | IS_DIRTY(DS_STENCIL_COMPARE_MASK) |
-        IS_DIRTY(DS_STENCIL_WRITE_MASK))) {
+        IS_DIRTY(DS_STENCIL_WRITE_MASK) | IS_DIRTY(RP_ATTACHMENTS))) {
       kk_cmd_release_dynamic_ds_state(cmd);
 
-      bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT;
+      bool has_depth =
+         pass_has_depth &&
+         (dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT);
       bool has_stencil =
-         dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT;
+         pass_has_stencil &&
+         (dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT);
       gfx->depth_stencil_state = kk_compile_depth_stencil_state(
          device, &dyn->ds, has_depth, has_stencil);
       mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
@@ -1122,17 +1130,25 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
    if (IS_SHADER_DIRTY(VERTEX) || fs_stats != gfx->fs_stats_bound) {
       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
       mtl_render_pipeline_state *render = vs->pipeline.gfx.render;
-      if (fs_stats) {
-         mtl_render_pipeline_state *counted =
-            kk_shader_get_stats_pipeline(device, vs);
-         if (counted)
-            render = counted;
-         else
+      gfx->icb_bound = vs->pipeline.gfx.render_icb;
+      if (fs_stats ||
+          !kk_shader_has_color_slots(vs, gfx->render.color_formats)) {
+         const struct kk_render_variant *variant = kk_shader_get_render_variant(
+            device, vs, gfx->render.color_formats, fs_stats);
+         /* Without the variant nothing draws any more, see kk_dispatch_draw:
+          * the pipeline itself would write into other attachments. */
+         if (!variant)
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         render = variant ? variant->render : NULL;
+         gfx->icb_bound = variant && variant->icb;
       }
-      mtl_render_set_pipeline_state(enc, render);
+      if (render)
+         mtl_render_set_pipeline_state(enc, render);
       gfx->fs_stats_bound = fs_stats;
+      if (!gfx->is_depth_stencil_dynamic)
+         gfx->depth_stencil_state = kk_shader_get_ds_state(
+            device, vs, pass_has_depth, pass_has_stencil);
       if (gfx->depth_stencil_state)
          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
    }
@@ -1718,7 +1734,8 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
        kk_gpu_supports_depth_bounds(&pdev->info)) {
       /* Metal does not expose a separate flag for enabling the depth bounds
        * test. Instead, it treats [0, 1] as disabled. */
-      bool bounds_enable = dyn->ds.depth.bounds_test.enable;
+      bool bounds_enable = dyn->ds.depth.bounds_test.enable &&
+                           gfx->render.depth_att.iview != NULL;
       float bounds_min = bounds_enable ? dyn->ds.depth.bounds_test.min : 0.0f;
       float bounds_max = bounds_enable ? dyn->ds.depth.bounds_test.max : 1.0f;
       mtl_set_depth_test_bounds(enc, bounds_min, bounds_max);
@@ -2100,6 +2117,10 @@ static void
 kk_dispatch_draw(struct kk_cmd_buffer *cmd, struct kk_draw_data data)
 {
    mtl_render_encoder *enc = cs_get_render(cmd);
+
+   /* The render pipeline may be missing, and the command buffer is invalid */
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
 
    if (kk_grid_is_indirect(data.grid)) {
       if (data.index.el_size_B) {
@@ -2917,7 +2938,7 @@ kk_can_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* The bound pipeline has to support indirect command buffers. Statistics
     * use another pipeline. */
-   if (!dev->icbs.fill || !vs || !vs->pipeline.gfx.render_icb ||
+   if (!dev->icbs.fill || !vs || !cmd->state.gfx.icb_bound ||
        cmd->state.stats.active || kk_stats_fs_counter(cmd))
       return false;
 

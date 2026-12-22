@@ -181,6 +181,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_generated_commands = true,
+      .EXT_dynamic_rendering_unused_attachments = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_metal = true,
       .EXT_external_memory_host = true,
@@ -487,6 +488,9 @@ kk_get_device_features(
       .deviceGeneratedCommands =
          supported_extensions->EXT_device_generated_commands,
       .dynamicGeneratedPipelineLayout = false,
+
+      /* VK_EXT_dynamic_rendering_unused_attachments */
+      .dynamicRenderingUnusedAttachments = true,
 
       /* VK_EXT_transform_feedback */
       .transformFeedback = supported_extensions->EXT_transform_feedback,

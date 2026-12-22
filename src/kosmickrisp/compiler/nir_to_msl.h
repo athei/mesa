@@ -61,6 +61,7 @@ msl_convert_access_flag(enum gl_access_qualifier qual)
    return MSL_ACCESS_READ_WRITE;
 }
 
+/* Also removes the color outputs whose format is PIPE_FORMAT_NONE. */
 bool msl_nir_fs_force_output_signedness(
    nir_shader *nir, enum pipe_format render_target_formats[MAX_DRAW_BUFFERS]);
 

@@ -147,6 +147,9 @@ struct kk_rendering_state {
    uint32_t color_att_count;
    struct kk_attachment color_att[KK_MAX_RTS];
    uint8_t color_map[KK_MAX_RTS];
+   /* The Metal color attachments of the pass, MTL_PIXEL_FORMAT_INVALID where
+    * it has none */
+   enum mtl_pixel_format color_formats[KK_MAX_RTS];
    struct kk_attachment depth_att;
    struct kk_attachment stencil_att;
    struct kk_attachment fsr_att;
@@ -181,6 +184,8 @@ struct kk_graphics_state {
 
    mtl_depth_stencil_state *depth_stencil_state;
    bool fs_stats_bound;
+   /* The bound render pipeline supports indirect command buffers */
+   bool icb_bound;
    mtl_render_pass_descriptor *render_pass_descriptor;
    bool is_depth_stencil_dynamic;
    bool is_cull_front_and_back;

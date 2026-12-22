@@ -63,6 +63,13 @@ fs_force_output_type(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
    enum pipe_format *render_target_formats = (enum pipe_format *)data;
    enum pipe_format format =
       render_target_formats[io.location - FRAG_RESULT_DATA0];
+   /* No attachment takes it. A render pass may have one there whose type
+    * differs, see kk_shader_get_render_variant. */
+   if (format == PIPE_FORMAT_NONE) {
+      nir_instr_remove(&intrin->instr);
+      return true;
+   }
+
    nir_alu_type type = nir_intrinsic_src_type(intrin);
    nir_alu_type base;
    if (util_format_is_float(format) || util_format_is_unorm(format) ||
@@ -86,6 +93,10 @@ bool
 msl_nir_fs_force_output_signedness(
    nir_shader *nir, enum pipe_format render_target_formats[MAX_DRAW_BUFFERS])
 {
+   for (uint32_t i = 0; i < MAX_DRAW_BUFFERS; i++) {
+      if (render_target_formats[i] == PIPE_FORMAT_NONE)
+         nir->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_DATA0 + i);
+   }
    return nir_shader_intrinsics_pass(nir, fs_force_output_type,
                                      nir_metadata_control_flow,
                                      render_target_formats);

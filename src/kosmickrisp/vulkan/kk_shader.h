@@ -133,18 +133,38 @@ struct kk_shader_info {
  * dispatched with */
 #define KK_POLY_WG_SIZE 64u
 
+/* A render pipeline compiled when a draw first needs it: for a render pass
+ * with other color attachments than the pipeline names, for counting fragment
+ * shader invocations, or both. Metal wants both to name the same ones.
+ *
+ * The vertex shader's list only grows, by at most one entry for each set of
+ * color formats among the render passes the pipeline draws in and either value
+ * of fs_stats, and an entry does not change once it is in the list.
+ * kk_shader_destroy frees them all. */
+struct kk_render_variant {
+   struct kk_render_variant *next;
+   mtl_render_pipeline_state *render;
+   enum mtl_pixel_format color_formats[MAX_DRAW_BUFFERS];
+   bool fs_stats;
+   /* render supports indirect command buffers */
+   bool icb;
+};
+
 /* Metal handles for binding. */
 struct kk_pipeline_handles {
    union {
       struct {
          mtl_render_pipeline_state *render;
-         mtl_render_pipeline_state *render_stats;
+         struct kk_render_variant *variants;
          /* VS, TCS, TES and the GS compute pass at most run before the render
           * pipeline. */
          mtl_compute_pipeline_state *pre_render[4];
          mtl_compute_pipeline_state *gs_count;
          mtl_compute_pipeline_state *gs_pre;
          mtl_depth_stencil_state *ds_handle;
+         /* ds_handle for render passes without a depth attachment, without a
+          * stencil attachment and without either, made on first use */
+         mtl_depth_stencil_state *ds_missing[3];
          uint32_t pre_render_count;
          /* render supports indirect command buffers */
          bool render_icb;
@@ -206,8 +226,16 @@ bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
 
 bool kk_nir_lower_poly(struct nir_shader *nir);
 
-mtl_render_pipeline_state *kk_shader_get_stats_pipeline(struct kk_device *dev,
-                                                        struct kk_shader *vs);
+bool kk_shader_has_color_slots(const struct kk_shader *vs,
+                               const enum mtl_pixel_format *pass_formats);
+const struct kk_render_variant *
+kk_shader_get_render_variant(struct kk_device *dev, struct kk_shader *vs,
+                             const enum mtl_pixel_format *pass_formats,
+                             bool fs_stats);
+mtl_depth_stencil_state *kk_shader_get_ds_state(struct kk_device *dev,
+                                                struct kk_shader *vs,
+                                                bool has_depth,
+                                                bool has_stencil);
 bool kk_nir_lower_null_images(nir_shader *nir);
 
 bool kk_nir_lower_textures(nir_shader *nir);

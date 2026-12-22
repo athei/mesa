@@ -291,13 +291,24 @@ fs_input_block(nir_shader *shader, struct nir_to_msl_ctx *ctx)
       }
    }
 
-   /* Enable reading from framebuffer */
+   /* Enable reading from framebuffer. The driver compiles the text again with
+    * KK_MISSING_COLORS, a mask of color attachments, for render passes without
+    * them: Metal refuses pipelines that read such an attachment. */
    u_foreach_bit64(location, shader->info.outputs_read) {
       struct io_slot_info info = ctx->outputs_info[location];
       const char *type = alu_type_to_string(info.type);
       const char *vector_suffix = vector_suffixes[info.num_components];
-      P_IND(ctx, "%s%s %s [[%s]];\n", type, vector_suffix,
-            FS_OUTPUT_NAME[location], FS_OUTPUT_SEMANTIC[location]);
+      const char *name = FS_OUTPUT_NAME[location];
+
+      assert(location >= FRAG_RESULT_DATA0);
+      P(ctx, "#if KK_MISSING_COLORS & %u\n",
+        1u << (location - FRAG_RESULT_DATA0));
+      P(ctx, "#define in_%s %s%s(0)\n", name, type, vector_suffix);
+      P(ctx, "#else\n");
+      P(ctx, "#define in_%s in.%s\n", name, name);
+      P_IND(ctx, "%s%s %s [[%s]];\n", type, vector_suffix, name,
+            FS_OUTPUT_SEMANTIC[location]);
+      P(ctx, "#endif\n");
    }
 
    ctx->indentlevel--;
@@ -520,7 +531,7 @@ msl_emit_output_var(struct nir_to_msl_ctx *ctx, nir_shader *shader)
       uint64_t actual_io =
          shader->info.outputs_read & shader->info.outputs_written;
       u_foreach_bit64(location, actual_io) {
-         P_IND(ctx, "out.%s = in.%s;\n", FS_OUTPUT_NAME[location],
+         P_IND(ctx, "out.%s = in_%s;\n", FS_OUTPUT_NAME[location],
                FS_OUTPUT_NAME[location]);
       }
       break;
@@ -534,7 +545,7 @@ msl_output_name(struct nir_to_msl_ctx *ctx, unsigned location,
                 unsigned component, bool load_from_input)
 {
    if (load_from_input) {
-      P(ctx, "in.");
+      P(ctx, "in_");
    } else {
       P(ctx, "out.");
    }
