@@ -273,7 +273,7 @@ KK_WORKAROUND_6 and KK_WORKAROUND_17 leading to compiler crashes in tests:
 
 KK_WORKAROUND_9
 ---------------
-| macOS version: 26.4.1
+| macOS version: 26.4.1, 27.3
 | Metal ticket: Not reported
 | Metal ticket status:
 | CTS test failure: ``dEQP-VK.reconvergence.maximal.compute.nesting*``
@@ -300,6 +300,32 @@ presumably because it re-ordered the operations to after the loop.
 
 To work around this, we add a trivial, always-true runtime condition to the
 break to ensure that the prior logic is not re-ordered.
+
+Shaders without ``MaximallyReconverges`` need it as well when a subgroup
+operation is in a block that only leads out of the loop. HLSL shaders loop over
+the values of a wave this way, and vkd3d-proton does not ask for the execution
+mode:
+
+.. code-block:: c
+
+   while (true) {
+      if (value == subgroupBroadcastFirst(value)) {
+         sum = subgroupAdd(value);
+         break;
+      }
+   }
+
+Other breaks stay plain unless the shader has the execution mode, since Metal
+cannot analyze a loop with the condition.
+
+The condition has to be one that Metal cannot fold. It knows which bits of the
+mask can be set, so a test that bit 63 is clear does not work.
+
+Fragment shaders also test ``simd_is_helper_thread()``: where the mask has no
+bits for helper threads, those would never leave the loop.
+
+| Log:
+| 2026-12-22: Applied without ``MaximallyReconverges`` as well, and to helpers
 
 KK_WORKAROUND_8
 ---------------

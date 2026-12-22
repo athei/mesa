@@ -10,6 +10,9 @@
 #include "nir_builder.h"
 #include "nir_range_analysis.h"
 
+#include "util/set.h"
+#include "util/u_dynarray.h"
+
 static const char *
 get_stage_string(mesa_shader_stage stage)
 {
@@ -2334,6 +2337,82 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
    }
 }
 
+static bool
+has_wide_subgroup_op(nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) &&
+          !nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP))
+         return true;
+   }
+   return false;
+}
+
+/* Adds the blocks in work and all that lead to them to seen, up to those it
+ * has. Returns whether an added one has a subgroup operation.
+ */
+static bool
+add_predecessors(struct util_dynarray *work, struct set *seen)
+{
+   bool subgroup_op = false;
+   while (util_dynarray_num_elements(work, nir_block *)) {
+      nir_block *block = util_dynarray_pop(work, nir_block *);
+      bool found;
+      _mesa_set_search_or_add(seen, block, &found);
+      if (found)
+         continue;
+
+      subgroup_op |= has_wide_subgroup_op(block);
+      nir_foreach_pred(pred, block)
+         util_dynarray_append(work, pred);
+   }
+   return subgroup_op;
+}
+
+/* KK_WORKAROUND_9: a block that does not lead back to the start of the loop
+ * is not part of it to Metal. Whether the break comes after a subgroup
+ * operation in such a block.
+ */
+static bool
+break_needs_condition(const struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
+{
+   if (ctx->disabled_workarounds & BITFIELD64_BIT(9))
+      return false;
+   if (ctx->shader->info.maximally_reconverges)
+      return true;
+   if (!ctx->shader->info.uses_wide_subgroup_intrinsics)
+      return false;
+
+   nir_cf_node *node = jump->instr.block->cf_node.parent;
+   while (node->type != nir_cf_node_loop)
+      node = node->parent;
+
+   nir_loop *loop = nir_cf_node_as_loop(node);
+   nir_block *start = nir_loop_first_block(loop);
+   nir_block *before = nir_loop_predecessor_block(loop);
+   struct set *seen = _mesa_pointer_set_create(NULL);
+   struct util_dynarray work;
+   util_dynarray_init(&work, NULL);
+
+   _mesa_set_add(seen, start);
+   nir_foreach_pred(pred, start) {
+      if (pred != before)
+         util_dynarray_append(&work, pred);
+   }
+   add_predecessors(&work, seen);
+
+   util_dynarray_append(&work, jump->instr.block);
+   bool needed = add_predecessors(&work, seen);
+
+   util_dynarray_fini(&work);
+   _mesa_set_destroy(seen, NULL);
+   return needed;
+}
+
 static void
 jump_instr_to_msl(struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
 {
@@ -2345,9 +2424,11 @@ jump_instr_to_msl(struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
       break;
    case nir_jump_break:
       /* KK_WORKAROUND_9 */
-      if (!ctx->shader->info.maximally_reconverges ||
-          (ctx->disabled_workarounds & BITFIELD64_BIT(9))) {
+      if (!break_needs_condition(ctx, jump)) {
          P_IND(ctx, "break;\n");
+      } else if (ctx->shader->info.stage == MESA_SHADER_FRAGMENT) {
+         P_IND(ctx, "if ((ulong)simd_active_threads_mask() || "
+                    "simd_is_helper_thread()) break;\n");
       } else {
          P_IND(ctx, "if ((ulong)simd_active_threads_mask()) break;\n");
       }
