@@ -1428,9 +1428,10 @@ kk_msl_store(const char *msl, struct msl_compile_data *data)
 /* nir_to_msl names every entry point this */
 static const char kk_msl_entrypoint[] = "main_entrypoint";
 
+/* missing_colors is for fragment shaders, see fs_input_block */
 static mtl_library *
 kk_msl_new_library(struct kk_device *device,
-                   const struct msl_compile_data *data,
+                   const struct msl_compile_data *data, uint8_t missing_colors,
                    bool preserve_invariance)
 {
    struct kk_physical_device *pdev = kk_device_physical(device);
@@ -1459,10 +1460,22 @@ kk_msl_new_library(struct kk_device *device,
 #endif
    }
 
+   char *variant = NULL;
+   if (missing_colors) {
+      variant = ralloc_asprintf(NULL, "#define KK_MISSING_COLORS %u\n%s",
+                                missing_colors, msl);
+      if (variant == NULL) {
+         free(text);
+         return NULL;
+      }
+      msl = variant;
+   }
+
    mtl_library *library = mtl_new_library(
       device->mtl_compiler_handle, msl, pdev->info.msl_version,
       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST,
       preserve_invariance);
+   ralloc_free(variant);
    free(text);
 
    return library;
@@ -1489,9 +1502,17 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
 
       /* Graphics pipeline. */
       mtl_release(pipe->gfx.render);
-      if (pipe->gfx.render_stats)
-         mtl_release(pipe->gfx.render_stats);
-      pipe->gfx.render_stats = NULL;
+      while (pipe->gfx.variants) {
+         struct kk_render_variant *variant = pipe->gfx.variants;
+         pipe->gfx.variants = variant->next;
+         mtl_release(variant->render);
+         free(variant);
+      }
+      for (uint32_t i = 0u; i < ARRAY_SIZE(pipe->gfx.ds_missing); ++i) {
+         if (pipe->gfx.ds_missing[i])
+            mtl_release(pipe->gfx.ds_missing[i]);
+         pipe->gfx.ds_missing[i] = NULL;
+      }
       if (pipe->gfx.ds_handle)
          mtl_release(pipe->gfx.ds_handle);
       pipe->gfx.render = NULL;
@@ -2246,7 +2267,7 @@ kk_compile_compute_pipeline(struct kk_device *device,
                             uint32_t local_size_threads,
                             mtl_compute_pipeline_state **pipe)
 {
-   mtl_library *library = kk_msl_new_library(device, data, false);
+   mtl_library *library = kk_msl_new_library(device, data, 0u, false);
    if (library == NULL)
       return VK_ERROR_INVALID_SHADER_NV;
 
@@ -2363,8 +2384,44 @@ kk_compile_depth_stencil_state(struct kk_device *device,
    return kk_compile_ds_state(device, &info);
 }
 
+/* The static depth stencil state of a pipeline in a render pass that has the
+ * given attachments: the tests of a missing one are off. */
+mtl_depth_stencil_state *
+kk_shader_get_ds_state(struct kk_device *dev, struct kk_shader *vs,
+                       bool has_depth, bool has_stencil)
+{
+   bool no_depth =
+      !has_depth && (vs->info.vs.has_depth_write ||
+                     vs->info.vs.depth_compare_op != VK_COMPARE_OP_ALWAYS);
+   bool no_stencil = !has_stencil && vs->info.vs.has_stencil_test;
+   if (!no_depth && !no_stencil)
+      return vs->pipeline.gfx.ds_handle;
+
+   mtl_depth_stencil_state **slot =
+      &vs->pipeline.gfx.ds_missing[no_depth + 2u * no_stencil - 1u];
+   mtl_depth_stencil_state *state = p_atomic_read(slot);
+   if (state)
+      return state;
+
+   struct kk_shader_info info = vs->info;
+   if (no_depth) {
+      info.vs.has_depth_write = false;
+      info.vs.depth_compare_op = VK_COMPARE_OP_ALWAYS;
+   }
+   if (no_stencil)
+      info.vs.has_stencil_test = false;
+   state = kk_compile_ds_state(dev, &info);
+
+   mtl_depth_stencil_state *old = p_atomic_cmpxchg(slot, NULL, state);
+   if (old) {
+      mtl_release(state);
+      return old;
+   }
+   return state;
+}
+
 /* Only the vertex shader of a pipeline compiles its stages again, for the
- * statistics pipeline and when it is deserialized, so the text moves there and
+ * render variants and when it is deserialized, so the text moves there and
  * the other stage keeps none. */
 static void
 kk_msl_move(struct msl_compile_data *dst, struct msl_compile_data *src)
@@ -2494,13 +2551,24 @@ gather_graphics_pipeline_create_info(
       vk_primitive_topology_to_mtl_primitive_topology_class(topology);
 }
 
-/* With icb, the pipeline supports indirect command buffers if Metal accepts
- * that for its shaders, and *icb says whether it does. */
+/* With *icb, the pipeline supports indirect command buffers if Metal accepts
+ * that for its shaders, and *icb says whether it does. The pipeline names the
+ * color attachments of color_formats. It does not write the ones vs has no
+ * format for, and the ones only vs has a format for are missing. */
 static mtl_render_pipeline_state *
 kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
-                       const struct msl_compile_data *fs_data, bool *icb)
+                       const enum mtl_pixel_format *color_formats,
+                       bool fs_stats, bool *icb)
 {
+   const struct msl_compile_data *fs_data =
+      fs_stats ? &vs->fs_stats : &vs->msl_data[MESA_SHADER_FRAGMENT];
    mtl_render_pipeline_state *render = NULL;
+   uint8_t missing_colors = 0u;
+   for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
+      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID &&
+          color_formats[i] == MTL_PIXEL_FORMAT_INVALID)
+         missing_colors |= BITFIELD_BIT(i);
+   }
 
    uint32_t raster_stages = vs->info.vs.additional_stages_bits &
                             BITFIELD_MASK(MESA_SHADER_FRAGMENT);
@@ -2508,14 +2576,16 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
       raster_stages ? util_last_bit(raster_stages) - 1u : MESA_SHADER_VERTEX;
    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
    /* The vertex function's position is [[invariant]] */
-   mtl_library *vertex_library = kk_msl_new_library(device, vs_data, true);
+   mtl_library *vertex_library =
+      kk_msl_new_library(device, vs_data, 0u, true);
    if (vertex_library == NULL)
       return NULL;
 
    mtl_function_descriptor *vertex_function =
       mtl_new_library_function_descriptor(vertex_library, kk_msl_entrypoint);
 
-   mtl_library *fragment_library = kk_msl_new_library(device, fs_data, false);
+   mtl_library *fragment_library =
+      kk_msl_new_library(device, fs_data, missing_colors, false);
    if (fragment_library == NULL)
       goto destroy_vertex;
    mtl_function_descriptor *fragment_function =
@@ -2537,9 +2607,17 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
     * color_attachment_count entries.
     */
    for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
-      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
-         mtl_render_pipeline_descriptor_set_color_attachment_format(
-            pipeline_descriptor, i, vs->info.vs.rt_formats[i]);
+      if (color_formats[i] == MTL_PIXEL_FORMAT_INVALID)
+         continue;
+      mtl_render_pipeline_descriptor_set_color_attachment_format(
+         pipeline_descriptor, i, color_formats[i]);
+      if (vs->info.vs.rt_formats[i] == MTL_PIXEL_FORMAT_INVALID) {
+         const struct mtl_color_attachment_blend no_write = {
+            .write_mask = MTL_COLOR_WRITE_MASK_NONE,
+         };
+         mtl_render_pipeline_descriptor_set_color_attachment_blend(
+            pipeline_descriptor, i, &no_write);
+      }
    }
 
    if (vs->info.vs.view_mask) {
@@ -2558,11 +2636,12 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
                                                            true);
       mtl_render_pipeline_descriptor_set_alpha_to_one(
          pipeline_descriptor, vs->info.vs.alpha_to_one);
-      mtl_render_pipeline_descriptor_set_color_attachment_blend(
-         pipeline_descriptor, 0, &vs->info.vs.rt0_blend);
+      if (!(missing_colors & 1u))
+         mtl_render_pipeline_descriptor_set_color_attachment_blend(
+            pipeline_descriptor, 0, &vs->info.vs.rt0_blend);
    }
 
-   if (icb && *icb) {
+   if (*icb) {
       mtl_render_pipeline_descriptor_set_support_indirect_command_buffers(
          pipeline_descriptor, true);
       render = mtl_new_render_pipeline(device->mtl_compiler_handle,
@@ -2652,31 +2731,87 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
                             (BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                              BITFIELD_BIT(MESA_SHADER_GEOMETRY)));
    pipe->gfx.render = kk_new_render_pipeline(
-      device, vs, &vs->msl_data[MESA_SHADER_FRAGMENT], &pipe->gfx.render_icb);
+      device, vs, vs->info.vs.rt_formats, false, &pipe->gfx.render_icb);
    if (pipe->gfx.render == NULL)
       result = VK_ERROR_INVALID_SHADER_NV;
 
    return result;
 }
 
-mtl_render_pipeline_state *
-kk_shader_get_stats_pipeline(struct kk_device *dev, struct kk_shader *vs)
+/* Whether the pipeline of vs names a color attachment exactly where the render
+ * pass has one. The formats are the same then: the API only lets either side
+ * have none. */
+bool
+kk_shader_has_color_slots(const struct kk_shader *vs,
+                          const enum mtl_pixel_format *pass_formats)
 {
-   mtl_render_pipeline_state *render = p_atomic_read(&vs->pipeline.gfx.render_stats);
-   if (render || !vs->info.has_fs_stats)
-      return render;
+   for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
+      if ((vs->info.vs.rt_formats[i] == MTL_PIXEL_FORMAT_INVALID) !=
+          (pass_formats[i] == MTL_PIXEL_FORMAT_INVALID))
+         return false;
+   }
+   return true;
+}
 
-   render = kk_new_render_pipeline(dev, vs, &vs->fs_stats, NULL);
-   if (render == NULL)
+static const struct kk_render_variant *
+kk_find_render_variant(const struct kk_render_variant *variant,
+                       const enum mtl_pixel_format *color_formats,
+                       bool fs_stats)
+{
+   while (variant && (variant->fs_stats != fs_stats ||
+                      memcmp(variant->color_formats, color_formats,
+                             sizeof(variant->color_formats))))
+      variant = variant->next;
+   return variant;
+}
+
+/* The pipeline of vs for render passes with the given color attachments, NULL
+ * when it does not compile. */
+const struct kk_render_variant *
+kk_shader_get_render_variant(struct kk_device *dev, struct kk_shader *vs,
+                             const enum mtl_pixel_format *pass_formats,
+                             bool fs_stats)
+{
+   struct kk_render_variant **list = &vs->pipeline.gfx.variants;
+   struct kk_render_variant *head = p_atomic_read(list);
+   const struct kk_render_variant *found =
+      kk_find_render_variant(head, pass_formats, fs_stats);
+   if (found || (fs_stats && !vs->info.has_fs_stats))
+      return found;
+
+   struct kk_render_variant *variant = malloc(sizeof(*variant));
+   if (variant == NULL)
       return NULL;
 
-   mtl_render_pipeline_state *old =
-      p_atomic_cmpxchg(&vs->pipeline.gfx.render_stats, NULL, render);
-   if (old) {
-      mtl_release(render);
-      return old;
+   *variant = (struct kk_render_variant){
+      .fs_stats = fs_stats,
+      /* Draws that count invocations do not use indirect command buffers */
+      .icb = !fs_stats && vs->pipeline.gfx.render_icb,
+   };
+   memcpy(variant->color_formats, pass_formats, sizeof(variant->color_formats));
+   variant->render = kk_new_render_pipeline(dev, vs, pass_formats, fs_stats,
+                                            &variant->icb);
+   if (variant->render == NULL) {
+      free(variant);
+      return NULL;
    }
-   return render;
+
+   /* Command buffers record on several threads. When another one put the same
+    * variant into the list first, that one stays and this one goes. */
+   while (true) {
+      variant->next = head;
+      struct kk_render_variant *old = p_atomic_cmpxchg(list, head, variant);
+      if (old == head)
+         return variant;
+
+      head = old;
+      found = kk_find_render_variant(head, pass_formats, fs_stats);
+      if (found) {
+         mtl_release(variant->render);
+         free(variant);
+         return found;
+      }
+   }
 }
 
 static bool
