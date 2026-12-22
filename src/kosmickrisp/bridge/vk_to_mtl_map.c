@@ -351,9 +351,9 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
                  stage == VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT) {
          result |= MTL_STAGE_FRAGMENT;
       } else if (stage == VK_PIPELINE_STAGE_2_CLEAR_BIT) {
-         /* TODO: Dispatch is required because of vkCmdUpdateBuffer and
-          * vkCmdFillBuffer, implement those as copies to get rid of Dispatch
-          * here. */
+         /* TODO: Dispatch is required because of vkCmdUpdateMemoryKHR,
+          * vkCmdFillMemoryKHR and vkCmdFillBuffer, implement those as copies
+          * to get rid of Dispatch here. */
          result |= MTL_STAGE_BLIT | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH;
       } else if (stage == VK_PIPELINE_STAGE_2_COPY_BIT) {
          /* vkCmdCopyQueryResults does the required barrier itself,
@@ -366,8 +366,9 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
       } else if (stage == VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) {
          /* vkCmdWriteBufferMarker2AMD does the required barrier itself,
           * so we don't need DISPATCH for that here. */
-         /* TODO: Implement vkCmdUpdateBuffer & vkCmdFillBuffer as copies
-          *       to get rid of DISPATCH. See above. */
+         /* TODO: Implement vkCmdUpdateMemoryKHR, vkCmdFillMemoryKHR &
+          *       vkCmdFillBuffer as copies to get rid of DISPATCH. See
+          *       above. */
          result |= MTL_STAGE_BLIT | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH;
       } else if (stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) {
          result |= MTL_STAGE_DISPATCH;
