@@ -15,6 +15,8 @@
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
+#include "nir_builder.h"
+
 #include "kk_entrypoints.h"
 
 static VkResult
@@ -332,4 +334,462 @@ kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
                  "meta:resolve_rendering");
    vk_meta_resolve_rendering(&cmd->vk, &dev->meta, pRenderingInfo);
    kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+}
+
+/* Copies of one aspect of a multisampled depth/stencil image. Metal copies
+ * both aspects between textures, and has no copy between multisampled textures
+ * and buffers. A compute shader reads the samples of the aspect into a buffer,
+ * and a render pass with only that aspect attached writes them. The buffer
+ * makes copies within one subresource work, which a pass cannot sample and
+ * render to at once. */
+
+/* Limits the buffer. Larger regions are copied in bands of rows. */
+#define KK_MS_COPY_MAX_BUFFER_SIZE_B (32u * 1024u * 1024u)
+#define KK_MS_COPY_WG_SIZE           8u
+
+enum kk_meta_object_key_type {
+   KK_META_OBJECT_KEY_MS_COPY_READ = VK_META_OBJECT_KEY_DRIVER_OFFSET,
+   KK_META_OBJECT_KEY_MS_COPY_WRITE,
+};
+
+struct kk_ms_copy_key {
+   enum kk_meta_object_key_type key_type;
+   VkImageAspectFlagBits aspect;
+   VkFormat format;
+   uint32_t samples;
+};
+
+struct kk_ms_copy_push {
+   uint64_t buffer;
+   /* Of the band, in the image the shader reads or writes */
+   uint32_t offset[2];
+   uint32_t extent[2];
+};
+
+struct kk_ms_copy_band {
+   uint64_t buffer;
+   VkOffset2D src_offset;
+   VkOffset2D dst_offset;
+   VkExtent2D extent;
+   uint32_t src_layer;
+   uint32_t dst_layer;
+};
+
+#define load_push(b, comps, bits, field)                                       \
+   nir_load_push_constant(                                                     \
+      b, comps, bits, nir_imm_int(b, offsetof(struct kk_ms_copy_push, field)))
+
+static nir_def *
+kk_ms_copy_sample_address(nir_builder *b, const struct kk_ms_copy_key *key,
+                          nir_def *coord, nir_def *sample)
+{
+   nir_def *index = nir_iadd(
+      b, nir_imul(b, nir_channel(b, coord, 1), load_push(b, 1, 32, extent[0])),
+      nir_channel(b, coord, 0));
+   index = nir_iadd(b, nir_imul_imm(b, index, key->samples), sample);
+   return nir_iadd(b, load_push(b, 1, 64, buffer),
+                   nir_u2u64(b, nir_imul_imm(b, index, sizeof(uint32_t))));
+}
+
+static nir_shader *
+kk_build_ms_copy_read(const struct kk_ms_copy_key *key)
+{
+   nir_builder build = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                      "kk-meta-ms-copy-read");
+   nir_builder *b = &build;
+   b->shader->info.workgroup_size[0] = KK_MS_COPY_WG_SIZE;
+   b->shader->info.workgroup_size[1] = KK_MS_COPY_WG_SIZE;
+   b->shader->info.workgroup_size[2] = 1;
+
+   const bool stencil = key->aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+   nir_variable *texture = nir_variable_create(
+      b->shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_MS, false, true,
+                        stencil ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT),
+      "src_tex");
+   texture->data.descriptor_set = 0;
+   texture->data.binding = 0;
+   nir_deref_instr *deref = nir_build_deref_var(b, texture);
+
+   nir_def *coord = nir_trim_vector(b, nir_load_global_invocation_id(b, 32), 2);
+   nir_push_if(b, nir_ball(b, nir_ult(b, coord, load_push(b, 2, 32, extent))));
+   {
+      nir_def *src = nir_iadd(b, coord, load_push(b, 2, 32, offset));
+      src = nir_vec3(b, nir_channel(b, src, 0), nir_channel(b, src, 1),
+                     nir_imm_int(b, 0));
+      for (uint32_t s = 0u; s < key->samples; s++) {
+         nir_def *sample = nir_imm_int(b, s);
+         nir_def *value = nir_txf_ms(b, src, sample, .texture_deref = deref);
+         nir_store_global(b, nir_channel(b, value, 0),
+                          kk_ms_copy_sample_address(b, key, coord, sample),
+                          .align_mul = sizeof(uint32_t));
+      }
+   }
+   nir_pop_if(b, NULL);
+
+   return b->shader;
+}
+
+static nir_shader *
+kk_build_ms_copy_write(const struct kk_ms_copy_key *key)
+{
+   nir_builder build = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL, "kk-meta-ms-copy-write");
+   nir_builder *b = &build;
+   b->shader->info.fs.uses_sample_shading = true;
+
+   nir_def *coord = nir_f2u32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2));
+   coord = nir_isub(b, coord, load_push(b, 2, 32, offset));
+   nir_def *value = nir_load_global(
+      b, 1, 32,
+      kk_ms_copy_sample_address(b, key, coord, nir_load_sample_id(b)));
+
+   const bool stencil = key->aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+   nir_variable *out =
+      nir_variable_create(b->shader, nir_var_shader_out,
+                          stencil ? glsl_uint_type() : glsl_float_type(),
+                          stencil ? "gl_FragStencilRef" : "gl_FragDepth");
+   out->data.location = stencil ? FRAG_RESULT_STENCIL : FRAG_RESULT_DEPTH;
+   nir_store_var(b, out, value, 0x1);
+
+   return b->shader;
+}
+
+static VkResult
+kk_get_ms_copy_read_pipeline(struct kk_device *dev,
+                             const struct kk_ms_copy_key *key,
+                             VkPipelineLayout *layout, VkPipeline *pipeline)
+{
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo set_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+   const VkPushConstantRange push_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = sizeof(struct kk_ms_copy_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, &set_info, &push_range, &key->key_type,
+      sizeof(key->key_type), layout);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *pipeline = vk_meta_lookup_pipeline(&dev->meta, key, sizeof(*key));
+   if (*pipeline != VK_NULL_HANDLE)
+      return VK_SUCCESS;
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = kk_build_ms_copy_read(key),
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage =
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = &nir_info,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .pName = "main",
+         },
+      .layout = *layout,
+   };
+   result = vk_meta_create_compute_pipeline(&dev->vk, &dev->meta, &info, key,
+                                            sizeof(*key), pipeline);
+   ralloc_free(nir_info.nir);
+   return result;
+}
+
+static VkResult
+kk_get_ms_copy_write_pipeline(struct kk_device *dev,
+                              const struct kk_ms_copy_key *key,
+                              VkPipelineLayout *layout, VkPipeline *pipeline)
+{
+   const VkPushConstantRange push_range = {
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .size = sizeof(struct kk_ms_copy_push),
+   };
+   VkResult result = vk_meta_get_pipeline_layout(&dev->vk, &dev->meta, NULL,
+                                                 &push_range, &key->key_type,
+                                                 sizeof(key->key_type), layout);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *pipeline = vk_meta_lookup_pipeline(&dev->meta, key, sizeof(*key));
+   if (*pipeline != VK_NULL_HANDLE)
+      return VK_SUCCESS;
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = kk_build_ms_copy_write(key),
+   };
+   const VkPipelineShaderStageCreateInfo stage_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .pNext = &nir_info,
+      .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .pName = "main",
+   };
+   const bool stencil = key->aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+   const VkStencilOpState stencil_state = {
+      .compareOp = VK_COMPARE_OP_ALWAYS,
+      .passOp = VK_STENCIL_OP_REPLACE,
+      .compareMask = ~0u,
+      .writeMask = ~0u,
+   };
+   const VkPipelineDepthStencilStateCreateInfo ds_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = !stencil,
+      .depthWriteEnable = !stencil,
+      .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+      .stencilTestEnable = stencil,
+      .front = stencil_state,
+      .back = stencil_state,
+   };
+   const VkGraphicsPipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 1,
+      .pStages = &stage_info,
+      .pDepthStencilState = &ds_info,
+      .layout = *layout,
+   };
+   const struct vk_meta_rendering_info render = {
+      .samples = key->samples,
+      .depth_attachment_format = stencil ? VK_FORMAT_UNDEFINED : key->format,
+      .stencil_attachment_format = stencil ? key->format : VK_FORMAT_UNDEFINED,
+   };
+   result = vk_meta_create_graphics_pipeline(
+      &dev->vk, &dev->meta, &info, &render, key, sizeof(*key), pipeline);
+   ralloc_free(nir_info.nir);
+   return result;
+}
+
+static VkResult
+kk_create_ms_copy_view(struct kk_cmd_buffer *cmd, struct kk_image *image,
+                       VkImageAspectFlagBits aspect, uint32_t layer,
+                       VkImageUsageFlags usage, VkImageView *view)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   const VkImageViewUsageCreateInfo usage_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+      .usage = usage,
+   };
+   const VkImageViewCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .pNext = &usage_info,
+      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+      .image = vk_image_to_handle(&image->vk),
+      .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+      .format = image->vk.format,
+      .subresourceRange =
+         {
+            .aspectMask = aspect,
+            .levelCount = 1,
+            .baseArrayLayer = layer,
+            .layerCount = 1,
+         },
+   };
+   return vk_meta_create_image_view(&cmd->vk, &dev->meta, &info, view);
+}
+
+static VkResult
+kk_ms_copy_read(struct kk_cmd_buffer *cmd, struct kk_image *src,
+                VkImageAspectFlagBits aspect,
+                const struct kk_ms_copy_band *band)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   VkCommandBuffer handle = kk_cmd_buffer_to_handle(cmd);
+   const struct kk_ms_copy_key key = {
+      .key_type = KK_META_OBJECT_KEY_MS_COPY_READ,
+      .aspect = aspect,
+      .format = src->vk.format,
+      .samples = src->vk.samples,
+   };
+
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+   VkResult result =
+      kk_get_ms_copy_read_pipeline(dev, &key, &layout, &pipeline);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkImageView view;
+   result = kk_create_ms_copy_view(cmd, src, aspect, band->src_layer,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT, &view);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkDescriptorImageInfo image_info = {
+      .imageView = view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = &image_info,
+   };
+   const struct kk_ms_copy_push push = {
+      .buffer = band->buffer,
+      .offset = {band->src_offset.x, band->src_offset.y},
+      .extent = {band->extent.width, band->extent.height},
+   };
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   disp->CmdBindPipeline(handle, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   disp->CmdPushDescriptorSetKHR(handle, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                                 0, 1, &write);
+   disp->CmdPushConstants(handle, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                          sizeof(push), &push);
+   disp->CmdDispatch(handle,
+                     DIV_ROUND_UP(band->extent.width, KK_MS_COPY_WG_SIZE),
+                     DIV_ROUND_UP(band->extent.height, KK_MS_COPY_WG_SIZE), 1);
+   return VK_SUCCESS;
+}
+
+static VkResult
+kk_ms_copy_write(struct kk_cmd_buffer *cmd, struct kk_image *dst,
+                 VkImageAspectFlagBits aspect,
+                 const struct kk_ms_copy_band *band)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   VkCommandBuffer handle = kk_cmd_buffer_to_handle(cmd);
+   const struct kk_ms_copy_key key = {
+      .key_type = KK_META_OBJECT_KEY_MS_COPY_WRITE,
+      .aspect = aspect,
+      .format = dst->vk.format,
+      .samples = dst->vk.samples,
+   };
+
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+   VkResult result =
+      kk_get_ms_copy_write_pipeline(dev, &key, &layout, &pipeline);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkImageView view;
+   result = kk_create_ms_copy_view(cmd, dst, aspect, band->dst_layer,
+                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                   &view);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkRenderingAttachmentInfo attachment = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const bool stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+   const VkRenderingInfo render = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {band->dst_offset, band->extent},
+      .layerCount = 1,
+      .pDepthAttachment = stencil ? NULL : &attachment,
+      .pStencilAttachment = stencil ? &attachment : NULL,
+   };
+   const struct vk_meta_rect rect = {
+      .x0 = band->dst_offset.x,
+      .y0 = band->dst_offset.y,
+      .x1 = band->dst_offset.x + band->extent.width,
+      .y1 = band->dst_offset.y + band->extent.height,
+   };
+   const struct kk_ms_copy_push push = {
+      .buffer = band->buffer,
+      .offset = {band->dst_offset.x, band->dst_offset.y},
+      .extent = {band->extent.width, band->extent.height},
+   };
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   disp->CmdBeginRendering(handle, &render);
+   disp->CmdBindPipeline(handle, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   disp->CmdPushConstants(handle, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                          sizeof(push), &push);
+   dev->meta.cmd_draw_rects(&cmd->vk, &dev->meta, 1, &rect);
+   disp->CmdEndRendering(handle);
+   return VK_SUCCESS;
+}
+
+static VkResult
+kk_ms_copy_band(struct kk_cmd_buffer *cmd, struct kk_image *src,
+                struct kk_image *dst, VkImageAspectFlagBits aspect,
+                const struct kk_ms_copy_band *band)
+{
+   struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   struct kk_meta_save save;
+
+   /* The read pushes a descriptor. Give it a push set of its own, so that it
+    * leaves the descriptors the application pushed alone. */
+   struct kk_push_descriptor_set *app_push = desc->push[0];
+   desc->push[0] = NULL;
+
+   /* The application's barriers cover the stage of Metal's copies, which
+    * neither of the two halves runs in. */
+   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_DISPATCH);
+   kk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE,
+                 "meta:copy_multisampled_aspect_read");
+   VkResult result = kk_ms_copy_read(cmd, src, aspect, band);
+   kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+   vk_free(&cmd->vk.pool->alloc, desc->push[0]);
+   desc->push[0] = app_push;
+   if (app_push && !desc->sets[0])
+      desc->push_dirty |= BITFIELD_BIT(0);
+   else
+      desc->push_dirty &= ~BITFIELD_BIT(0);
+
+   if (result != VK_SUCCESS)
+      return result;
+
+   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_FRAGMENT);
+   kk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                 "meta:copy_multisampled_aspect_write");
+   result = kk_ms_copy_write(cmd, dst, aspect, band);
+   kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   kk_cmd_barrier(cmd, MTL_STAGE_FRAGMENT, MTL_STAGE_ALL);
+   return result;
+}
+
+void
+kk_meta_copy_multisampled_aspect(struct kk_cmd_buffer *cmd,
+                                 struct kk_image *src, struct kk_image *dst,
+                                 const VkImageCopy2 *region)
+{
+   const VkImageAspectFlagBits aspect = region->srcSubresource.aspectMask;
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+   const uint32_t row_size_B =
+      region->extent.width * src->vk.samples * sizeof(uint32_t);
+   const uint32_t rows =
+      MIN2(region->extent.height, KK_MS_COPY_MAX_BUFFER_SIZE_B / row_size_B);
+
+   struct kk_ptr buffer =
+      kk_pool_alloc(cmd, rows * row_size_B, sizeof(uint32_t));
+   if (unlikely(!buffer.gpu))
+      return;
+
+   for (uint32_t l = 0u; l < layer_count; l++) {
+      for (uint32_t y = 0u; y < region->extent.height; y += rows) {
+         const struct kk_ms_copy_band band = {
+            .buffer = buffer.gpu,
+            .src_offset = {region->srcOffset.x, region->srcOffset.y + y},
+            .dst_offset = {region->dstOffset.x, region->dstOffset.y + y},
+            .extent = {region->extent.width,
+                       MIN2(rows, region->extent.height - y)},
+            .src_layer = region->srcSubresource.baseArrayLayer + l,
+            .dst_layer = region->dstSubresource.baseArrayLayer + l,
+         };
+         VkResult result = kk_ms_copy_band(cmd, src, dst, aspect, &band);
+         if (unlikely(result != VK_SUCCESS)) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return;
+         }
+      }
+   }
 }
