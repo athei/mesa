@@ -16,6 +16,7 @@
 #include "kk_format.h"
 #include "kk_icb.h"
 #include "kk_image_view.h"
+#include "kk_instance.h"
 #include "kk_physical_device.h"
 #include "kk_query_pool.h"
 
@@ -70,6 +71,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->ts_resolves);
    util_dynarray_clear(&cmd->ts_fills);
    util_dynarray_clear(&cmd->ts_stage_map);
+   util_dynarray_clear(&cmd->barrier.targets);
    cmd->ts_shared.heap = NULL;
    cmd->ts_written = false;
    cmd->query_barrier.op = KK_QUERY_OP_NONE;
@@ -180,6 +182,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->ts_stage_map);
    util_dynarray_fini(&cmd->ts_entries);
    util_dynarray_fini(&cmd->icbs);
+   util_dynarray_fini(&cmd->barrier.targets);
 
    vk_free(&pool->vk.alloc, cmd);
 }
@@ -218,6 +221,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
    cmd->post_render_stats = UTIL_DYNARRAY_INIT;
    cmd->pending_query_copies = UTIL_DYNARRAY_INIT;
+   cmd->barrier.targets = UTIL_DYNARRAY_INIT;
 
    {
       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
@@ -264,6 +268,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
 
    cmd->barrier.pending.after = 0u;
    cmd->barrier.pending.before = 0u;
+   cmd->barrier.targets_known = false;
    memset(cmd->barrier.chained_stages, 0, sizeof(cmd->barrier.chained_stages));
    memset(cmd->barrier.needs_consumer_barrier, 0,
           sizeof(cmd->barrier.needs_consumer_barrier));
@@ -357,6 +362,140 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
       mtl_encoder_push_debug_group(encoder, label->pLabelName);
 }
 
+static bool
+kk_cmd_syncs_render_passes(struct kk_cmd_buffer *cmd)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kk_physical_device *pdev = kk_device_physical(dev);
+
+   return kk_physical_device_instance(pdev)->drirc.misc.sync_render_passes;
+}
+
+static struct kk_render_target
+kk_render_target_of_view(const struct kk_image_view *iview)
+{
+   const struct kk_image *image =
+      container_of(iview->vk.image, struct kk_image, vk);
+   const struct kk_image_plane *plane =
+      &image->planes[iview->planes[0].image_plane];
+
+   /* The pages of a sparse image can be those of any other one, a drawable has
+    * no address, and host memory can be imported at more than one. */
+   if (image->sparse || !plane->mem || !plane->mem->bo->mtl_handle)
+      return (struct kk_render_target){.end = UINT64_MAX};
+
+   return (struct kk_render_target){
+      .plane = plane,
+      .start = plane->addr,
+      .end = plane->addr + plane->layout.size_B,
+      .level = iview->vk.base_mip_level,
+      .base_layer = iview->vk.base_array_layer,
+      .layer_count = iview->vk.layer_count,
+   };
+}
+
+static bool
+kk_render_targets_overlap(const struct kk_render_target *a,
+                          const struct kk_render_target *b)
+{
+   if (a->plane && a->plane == b->plane)
+      return a->level == b->level &&
+             a->base_layer < b->base_layer + b->layer_count &&
+             b->base_layer < a->base_layer + a->layer_count;
+
+   return a->start < b->end && b->start < a->end;
+}
+
+/* An attachment and a resolve target for each color, depth and stencil. */
+#define KK_MAX_RENDER_TARGETS (2u * (KK_MAX_RTS + 2u))
+
+/* Every pass is compared with the whole list, so a pass that would make it
+ * longer has a barrier, which empties it. */
+#define KK_MAX_LISTED_RENDER_TARGETS 1024u
+
+/* Returns how many targets the render state has, none outside a pass. */
+static uint32_t
+kk_get_render_targets(const struct kk_rendering_state *render,
+                      struct kk_render_target targets[KK_MAX_RENDER_TARGETS])
+{
+   const struct kk_attachment *atts[KK_MAX_RTS + 2u];
+   uint32_t att_count = 0u, count = 0u;
+
+   for (uint32_t i = 0u; i < render->color_att_count; i++)
+      atts[att_count++] = &render->color_att[i];
+   atts[att_count++] = &render->depth_att;
+   atts[att_count++] = &render->stencil_att;
+
+   for (uint32_t i = 0u; i < att_count; i++) {
+      if (atts[i]->iview)
+         targets[count++] = kk_render_target_of_view(atts[i]->iview);
+      if (atts[i]->resolve_iview)
+         targets[count++] = kk_render_target_of_view(atts[i]->resolve_iview);
+   }
+   return count;
+}
+
+static void
+kk_cmd_list_render_targets(struct kk_cmd_buffer *cmd,
+                           const struct kk_render_target *targets,
+                           uint32_t count)
+{
+   if (count == 0u)
+      return;
+
+   void *listed = util_dynarray_grow(&cmd->barrier.targets,
+                                     struct kk_render_target, count);
+   if (likely(listed))
+      memcpy(listed, targets, count * sizeof(*targets));
+   else
+      cmd->barrier.targets_known = false;
+}
+
+/* Later render passes wait for all the earlier ones from here on. A pass that
+ * is open can go on in another encoder, so its targets stay. */
+static void
+kk_cmd_render_passes_synced(struct kk_cmd_buffer *cmd)
+{
+   if (!kk_cmd_syncs_render_passes(cmd))
+      return;
+
+   struct kk_render_target targets[KK_MAX_RENDER_TARGETS];
+   uint32_t count = kk_get_render_targets(&cmd->state.gfx.render, targets);
+
+   util_dynarray_clear(&cmd->barrier.targets);
+   cmd->barrier.targets_known = true;
+   kk_cmd_list_render_targets(cmd, targets, count);
+}
+
+void
+kk_cmd_order_render_pass(struct kk_cmd_buffer *cmd)
+{
+   if (!kk_cmd_syncs_render_passes(cmd))
+      return;
+
+   struct kk_render_target targets[KK_MAX_RENDER_TARGETS];
+   uint32_t count = kk_get_render_targets(&cmd->state.gfx.render, targets);
+   if (count == 0u)
+      return;
+
+   uint32_t listed = util_dynarray_num_elements(&cmd->barrier.targets,
+                                                struct kk_render_target);
+   bool wait = !cmd->barrier.targets_known ||
+               listed + count > KK_MAX_LISTED_RENDER_TARGETS;
+   util_dynarray_foreach(&cmd->barrier.targets, struct kk_render_target, t) {
+      for (uint32_t i = 0u; i < count && !wait; i++)
+         wait = kk_render_targets_overlap(&targets[i], t);
+      if (wait)
+         break;
+   }
+
+   /* The barrier lists the targets, now or when the encoder starts. */
+   if (wait)
+      kk_cmd_barrier(cmd, MTL_STAGE_FRAGMENT, MTL_STAGE_FRAGMENT);
+   else
+      kk_cmd_list_render_targets(cmd, targets, count);
+}
+
 static void
 kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
                               mtl_command_encoder *encoder)
@@ -379,6 +518,10 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
          cmd->barrier.needs_consumer_barrier[index] &=
             ~cmd->barrier.pending.after;
       }
+
+      if (cmd->barrier.pending.after & cmd->barrier.pending.before &
+          MTL_STAGE_FRAGMENT)
+         kk_cmd_render_passes_synced(cmd);
    }
 
    cmd->barrier.pending.before = 0u;
@@ -852,6 +995,9 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
                before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER, visibility);
          }
       }
+
+      if (after_stages & before_stages & MTL_STAGE_FRAGMENT)
+         kk_cmd_render_passes_synced(cmd);
    } else {
       /* Don't start a compute encoder for the barrier, let the next encoder
        * flush it using a consumer barrier. */

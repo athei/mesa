@@ -23,7 +23,7 @@ def declare_options():
           "Forces all pre-rasterization shader geometry outputs to be invariant",
           c_name="position_always_invariant"),
         B("kk_sync_render_passes", False,
-          "Prevents overlapping render encoders to work around game bugs",
+          "Orders render passes that draw to the same memory to work around game bugs",
           c_name="sync_render_passes"),
         B("kk_expose_device_local_only_memory_type", False,
           "Expose an extra DEVICE_LOCAL-only memory type on the same heap. Some applications expect memory that is not HOST_VISIBLE, but its presence makes vkd3d-proton treat the device as non-UMA.",

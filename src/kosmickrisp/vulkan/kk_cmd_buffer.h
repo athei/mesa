@@ -162,6 +162,8 @@ struct kk_rendering_state {
    VkSampleLocationEXT sample_locations[KK_MAX_SAMPLES];
    bool force_attachment_store;
    bool rendering_to_whole_framebuffer;
+   /* The pass began at vkCmdBeginCustomResolveEXT. */
+   bool custom_resolve;
 };
 
 /* Dirty tracking bits for state not tracked by vk_dynamic_graphics_state or
@@ -316,6 +318,19 @@ struct kk_ts_stage_entry {
    uint32_t index;
 };
 
+/* What a render pass draws or resolves to: some layers of a level of an image
+ * plane, in the memory from start to end. */
+struct kk_render_target {
+   /* NULL when the driver does not know the memory of the plane. The target
+    * then overlaps with every other one. */
+   const struct kk_image_plane *plane;
+   uint64_t start;
+   uint64_t end;
+   uint32_t level;
+   uint32_t base_layer;
+   uint32_t layer_count;
+};
+
 struct kk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -433,6 +448,14 @@ struct kk_cmd_buffer {
       } pending;
       enum mtl_stages needs_consumer_barrier[10];
       enum mtl_stages chained_stages[10];
+      /* With kk_sync_render_passes, the targets of the render passes since the
+       * last barrier from fragment to fragment work (struct kk_render_target).
+       * While targets_known is false, a pass has to wait for more than them:
+       * for earlier command buffers, for a resolve by draw or a custom one,
+       * which read attachments that are not listed, or for targets that the
+       * list had no memory for. */
+      struct util_dynarray targets;
+      bool targets_known;
    } barrier;
 
    /* Consecutive query resets or copies share one barrier before them and one
@@ -495,6 +518,13 @@ void kk_cmd_flush_query_barrier(struct kk_cmd_buffer *cmd, bool ending_encoder);
 void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
 bool kk_cmd_has_pending_ts_resolves(const struct kk_cmd_buffer *cmd);
 void cs_end(struct kk_cmd_buffer *cmd);
+
+/**
+ * With kk_sync_render_passes, makes the render pass that begins wait for the
+ * earlier ones if one of them may have drawn to a target of it. The render
+ * state has to be set, and the encoder must not have started.
+ */
+void kk_cmd_order_render_pass(struct kk_cmd_buffer *cmd);
 
 void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
                                         uint64_t addr);
