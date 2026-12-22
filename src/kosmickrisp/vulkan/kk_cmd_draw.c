@@ -656,7 +656,9 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    kk_apply_attachment_store_ops(cmd, false);
 
-   if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
+   bool suspending = render->flags & VK_RENDERING_SUSPENDING_BIT;
+   bool in_encoder = cmd->metal.render != NULL;
+   if (suspending && in_encoder) {
       /* We assume suspending render passes are at the end of the command buffer
        * so avoid adding pending stages which would force us to create a compute
        * encoder. Hopefully we'll be able to properly support suspend+resume at
@@ -686,6 +688,18 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    if (need_meta_resolve) {
       kk_meta_resolve_rendering(cmd, &vk_render);
+   }
+
+   /* Only the pass that resumes this one can follow, and that one has the
+    * barriers below when it ends. */
+   if (suspending) {
+      if (!in_encoder) {
+         /* Other work has ended the encoder of the pass, and cs_end the one of
+          * that work. */
+         cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
+         cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
+      }
+      return;
    }
 
    if (!rendering_to_whole_framebuffer) {
