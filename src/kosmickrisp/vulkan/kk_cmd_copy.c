@@ -19,6 +19,8 @@
 #include "util/format/u_format.h"
 #include "util/u_math.h"
 
+#include "vk_format.h"
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
                   const VkCopyBufferInfo2 *pCopyBufferInfo)
@@ -424,6 +426,31 @@ needs_multisampled_aspect_copy(const struct kk_image *src,
           !copies_all_aspects(src, region->srcSubresource.aspectMask);
 }
 
+/* Metal copies only between textures of the same format, and has no copy between
+ * multisampled textures and buffers. Depth and stencil formats have no view in
+ * a color format, so copies between those and color still go to the buffer. */
+static bool
+needs_multisampled_format_copy(const struct kk_image *src,
+                               const struct kk_image *dst)
+{
+   return src->vk.samples > 1u &&
+          src->planes[0].layout.format.pipe !=
+             dst->planes[0].layout.format.pipe &&
+          !vk_format_is_depth_or_stencil(src->vk.format) &&
+          !vk_format_is_depth_or_stencil(dst->vk.format);
+}
+
+/* Metal does not hold the copy of a multisampled texture back for a queue
+ * barrier with ResourceAlias visibility, not even together with Device. The
+ * barriers of the command buffer have that visibility, so add one with Device
+ * alone. */
+static void
+barrier_before_multisampled_copy(mtl_compute_encoder *encoder)
+{
+   mtl_barrier_after_queue_stages(encoder, MTL_STAGE_FRAGMENT | MTL_STAGE_BLIT,
+                                  MTL_STAGE_BLIT, MTL_VISIBILITY_OPTION_DEVICE);
+}
+
 /* Copies images through Metal's texture->texture copy mechanism */
 static void
 copy_image(struct kk_cmd_buffer *cmd, struct kk_image *src, uint32_t src_index,
@@ -433,14 +460,8 @@ copy_image(struct kk_cmd_buffer *cmd, struct kk_image *src, uint32_t src_index,
    struct kk_image_plane *src_plane = &src->planes[src_index];
    struct kk_image_plane *dst_plane = &dst->planes[dst_index];
 
-   /* Metal does not hold the copy of a multisampled texture back for a queue
-    * barrier with ResourceAlias visibility, not even together with Device. The
-    * barriers of the command buffer have that visibility, so add one with
-    * Device alone. */
    if (src_plane->layout.sample_count_sa > 1u)
-      mtl_barrier_after_queue_stages(
-         encoder, MTL_STAGE_FRAGMENT | MTL_STAGE_BLIT, MTL_STAGE_BLIT,
-         MTL_VISIBILITY_OPTION_DEVICE);
+      barrier_before_multisampled_copy(encoder);
 
    /* From the Vulkan 1.3.217 spec:
     *
@@ -489,6 +510,126 @@ copy_image(struct kk_cmd_buffer *cmd, struct kk_image *src, uint32_t src_index,
    }
 }
 
+/* The most sample data the temporary texture of a copy between multisampled
+ * formats holds. Larger regions are copied in bands of rows. */
+#define KK_MS_COPY_MAX_TEMP_SIZE_B (32u * 1024u * 1024u)
+
+/* Creates a multisampled texture of the source's format and a view of it in
+ * the destination's format. The command buffer owns both. */
+static bool
+create_format_copy_texture(struct kk_cmd_buffer *cmd,
+                           const struct kk_image_layout *src,
+                           const struct kk_image_layout *dst, uint32_t width,
+                           uint32_t height, mtl_texture **texture_out,
+                           mtl_texture **view_out)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kk_image_layout layout = {
+      .width_px = width,
+      .height_px = height,
+      .depth_px = 1u,
+      .layers = 1u,
+      .levels = 1u,
+      .type = MTL_TEXTURE_TYPE_2D_MULTISAMPLE,
+      .sample_count_sa = src->sample_count_sa,
+      .usage = MTL_TEXTURE_USAGE_SHADER_READ |
+               MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
+      .format = {.pipe = src->format.pipe, .mtl = src->format.mtl},
+   };
+   const struct kk_view_layout view_layout = {
+      .view_type = VK_IMAGE_VIEW_TYPE_2D,
+      .sample_count_sa = src->sample_count_sa,
+      .format = {.pipe = dst->format.pipe, .mtl = dst->format.mtl},
+      .array_len = 1u,
+      .num_levels = 1u,
+   };
+   uint64_t size_B, align_B;
+   mtl_heap_texture_size_and_align_with_descriptor(dev->mtl_handle, &layout,
+                                                   &size_B, &align_B);
+
+   struct kk_bo *bo;
+   VkResult result = kk_alloc_bo(dev, &cmd->vk.base, size_B, align_B, &bo);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+   util_dynarray_append(&cmd->large_bos, bo);
+
+   *texture_out = mtl_new_texture_with_descriptor(bo->mtl_handle, &layout, 0u);
+   if (*texture_out) {
+      util_dynarray_append(&cmd->textures, *texture_out);
+      *view_out = mtl_new_texture_view_with(*texture_out, &view_layout, false);
+      if (*view_out) {
+         util_dynarray_append(&cmd->textures, *view_out);
+         return true;
+      }
+   }
+
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   return false;
+}
+
+/* Copies between multisampled images of different formats of the same size.
+ * The bits go to a texture of the source's format first, and from a view of it
+ * in the destination's format to the destination. */
+static void
+copy_multisampled_formats(struct kk_cmd_buffer *cmd, struct kk_image *src,
+                          struct kk_image *dst, const VkImageCopy2 *region)
+{
+   const struct kk_image_plane *src_plane = &src->planes[0];
+   const struct kk_image_plane *dst_plane = &dst->planes[0];
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+   const uint32_t row_size_B =
+      util_format_get_stride(src_plane->layout.format.pipe,
+                             region->extent.width) *
+      src->vk.samples;
+   const uint32_t rows =
+      MIN2(region->extent.height, KK_MS_COPY_MAX_TEMP_SIZE_B / row_size_B);
+
+   mtl_texture *texture, *view;
+   if (unlikely(!create_format_copy_texture(
+          cmd, &src_plane->layout, &dst_plane->layout, region->extent.width,
+          rows, &texture, &view)))
+      return;
+
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+   barrier_before_multisampled_copy(encoder);
+
+   const struct mtl_origin origin = {0};
+   for (uint32_t l = 0u; l < layer_count; l++) {
+      for (uint32_t y = 0u; y < region->extent.height; y += rows) {
+         const struct mtl_size size = {
+            .x = region->extent.width,
+            .y = MIN2(rows, region->extent.height - y),
+            .z = 1u,
+         };
+         struct mtl_origin src_origin =
+            vk_offset_3d_to_mtl_origin(&region->srcOffset);
+         struct mtl_origin dst_origin =
+            vk_offset_3d_to_mtl_origin(&region->dstOffset);
+         src_origin.y += y;
+         dst_origin.y += y;
+
+         mtl_copy_from_texture_to_texture(
+            encoder, src_plane->mtl_handle,
+            region->srcSubresource.baseArrayLayer + l,
+            region->srcSubresource.mipLevel, src_origin, size, texture, 0u, 0u,
+            origin);
+         mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT,
+                                          MTL_STAGE_BLIT,
+                                          MTL_VISIBILITY_OPTION_DEVICE);
+         mtl_copy_from_texture_to_texture(
+            encoder, view, 0u, 0u, origin, size, dst_plane->mtl_handle,
+            region->dstSubresource.baseArrayLayer + l,
+            region->dstSubresource.mipLevel, dst_origin);
+         mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT,
+                                          MTL_STAGE_BLIT,
+                                          MTL_VISIBILITY_OPTION_DEVICE);
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
                  const VkCopyImageInfo2 *pCopyImageInfo)
@@ -513,6 +654,8 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
       if (can_do_image_to_image_copy(src, src_index, dst, dst_index, region))
          copy_image(cmd, src, src_index, dst, dst_index, region);
+      else if (needs_multisampled_format_copy(src, dst))
+         copy_multisampled_formats(cmd, src, dst, region);
       else if (!needs_multisampled_aspect_copy(src, dst, region)) {
          struct kk_image_plane *src_plane = &src->planes[src_index];
          enum pipe_format src_format =
@@ -552,6 +695,7 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
             kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
          if (!can_do_image_to_image_copy(src, src_index, dst, dst_index,
                                          region) &&
+             !needs_multisampled_format_copy(src, dst) &&
              !needs_multisampled_aspect_copy(src, dst, region))
             buffer_offset = copy_through_buffer(
                cmd, src, src_index, dst, dst_index, buf.buffer,

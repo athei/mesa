@@ -54,6 +54,11 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
 
    kk_cmd_pool_free_bo_list(pool, &cmd->uploader.bos);
 
+   util_dynarray_foreach(&cmd->textures, mtl_texture *, texture) {
+      mtl_release(*texture);
+   }
+   util_dynarray_clear(&cmd->textures);
+
    /* Release all BOs used as descriptor buffers for submissions */
    util_dynarray_foreach(&cmd->large_bos, struct kk_bo *, bo) {
       kk_destroy_bo(dev, *bo);
@@ -166,6 +171,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    kk_cmd_release_resources(dev, cmd);
    util_dynarray_fini(&cmd->metal.done_bufs);
    util_dynarray_fini(&cmd->large_bos);
+   util_dynarray_fini(&cmd->textures);
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->post_render_stats);
    util_dynarray_fini(&cmd->pending_query_copies);
@@ -223,6 +229,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    }
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
+   cmd->textures = UTIL_DYNARRAY_INIT;
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations =

@@ -413,6 +413,9 @@ struct kk_cmd_buffer {
    /* Owned large BOs */
    struct util_dynarray large_bos;
 
+   /* Owned textures, placed in the large BOs */
+   struct util_dynarray textures;
+
    /* Does the command buffer use the geometry heap? */
    bool uses_heap;
    bool keep_heap;
