@@ -254,6 +254,13 @@ enum kk_feature_key {
    KK_FEAT_SAMPLER_MINMAX = BITFIELD_BIT(4),
    KK_FEAT_SPARSE_RESIDENCY = BITFIELD_BIT(5),
    KK_FEAT_NON_SEAMLESS_CUBE = BITFIELD_BIT(6),
+   /* The device's robustness state, see vk_device_init(). The runtime hashes
+    * it for shaders from SPIR-V, but not for the driver's own shaders, which
+    * are lowered with it too. */
+   KK_FEAT_ROBUST_BUFFER_ACCESS = BITFIELD_BIT(7),
+   KK_FEAT_ROBUST_BUFFER_ACCESS_2 = BITFIELD_BIT(8),
+   KK_FEAT_ROBUST_IMAGE_ACCESS = BITFIELD_BIT(9),
+   KK_FEAT_ROBUST_IMAGE_ACCESS_2 = BITFIELD_BIT(10),
 };
 
 /* Whether a draw may have a forced UNORM depth bias with depth clip off, whose
@@ -308,6 +315,14 @@ kk_make_feature_key(const struct vk_features *feats,
       key |= KK_FEAT_PIPELINE_STATISTICS_QUERY;
    if (feats->nonSeamlessCubeMap)
       key |= KK_FEAT_NON_SEAMLESS_CUBE;
+   if (feats->robustBufferAccess)
+      key |= KK_FEAT_ROBUST_BUFFER_ACCESS;
+   if (feats->robustBufferAccess2)
+      key |= KK_FEAT_ROBUST_BUFFER_ACCESS_2;
+   if (feats->robustImageAccess)
+      key |= KK_FEAT_ROBUST_IMAGE_ACCESS;
+   if (feats->robustImageAccess2)
+      key |= KK_FEAT_ROBUST_IMAGE_ACCESS_2;
    return key;
 }
 
@@ -3655,7 +3670,12 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
 
    struct kk_shader_info info;
    blob_copy_bytes(blob, &info, sizeof(info));
-   if (blob->overrun)
+   /* The stages index msl_data, and the vertex shader is not an additional
+    * one */
+   if (blob->overrun || (unsigned)info.stage >= MESA_SHADER_STAGES ||
+       (info.stage == MESA_SHADER_VERTEX &&
+        (info.vs.additional_stages_bits >= BITFIELD_BIT(MESA_SHADER_STAGES) ||
+         (info.vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_VERTEX)))))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    struct kk_shader *shader = vk_shader_zalloc(
@@ -3668,7 +3688,6 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       goto fail;
 
    shader->info = info;
-   kk_device_lock_atomic64(dev, shader->info.atomic64_locked);
 
    if (shader->info.stage == MESA_SHADER_VERTEX) {
       u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
@@ -3702,6 +3721,9 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       if (result != VK_SUCCESS)
          goto fail;
    }
+
+   /* Not for an entry that was rejected above */
+   kk_device_lock_atomic64(dev, shader->info.atomic64_locked);
 
    if (info.stage == MESA_SHADER_COMPUTE) {
       uint32_t local_size_threads = shader->info.cs.local_size.x *
