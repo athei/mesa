@@ -728,8 +728,28 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
                                          sampler_lod_max_fp16),
                ctx));
 
+      nir_def *flags = load_resource_deref_desc(
+         b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
+         plane_offset_B + offsetof(struct kk_sampled_image_descriptor,
+                                   sampler_minmax_flags),
+         ctx);
+
+      nir_def *bias =
+         nir_bcsel(b, nir_test_mask(b, flags, KK_SAMPLER_ROUNDS_MIPS_UP),
+                   nir_imm_float(b, -KK_LOD_STEP), nir_imm_float(b, 0.0f));
+      nir_def *tex_bias = nir_steal_tex_src(tex, nir_tex_src_bias);
+      if (tex_bias)
+         bias = nir_fadd(b, bias, nir_f2f32(b, tex_bias));
+
+      nir_tex_instr_add_src(tex, nir_tex_src_bias, bias);
       nir_tex_instr_add_src(tex, nir_tex_src_min_lod, lod_min);
       nir_tex_instr_add_src(tex, nir_tex_src_max_lod_kk, lod_max);
+
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *level =
+         kk_nir_sampled_level(b, flags, nir_channel(b, &tex->def, 0));
+      nir_def *lods = nir_vec2(b, level, nir_channel(b, &tex->def, 1));
+      nir_def_rewrite_uses_after(&tex->def, lods);
    }
 
    return true;

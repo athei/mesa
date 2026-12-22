@@ -2123,6 +2123,19 @@ tex_coord_swizzle(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
 }
 
 static void
+unclamped_lod_to_msl(struct nir_to_msl_ctx *ctx, nir_src *texhandle,
+                     nir_src *sampler, nir_src *coord, nir_src *bias)
+{
+   src_to_msl(ctx, texhandle);
+   P(ctx, ".calculate_unclamped_lod(");
+   src_to_msl(ctx, sampler);
+   P(ctx, ", ");
+   src_to_msl(ctx, coord);
+   P(ctx, ") + ");
+   src_to_msl(ctx, bias);
+}
+
+static void
 tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
 {
    nir_src *texhandle = nir_tex_get_src(tex, nir_tex_src_texture_handle);
@@ -2300,30 +2313,17 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
       nir_src *bias = nir_tex_get_src(tex, nir_tex_src_bias);
       nir_src *min = nir_tex_get_src(tex, nir_tex_src_min_lod);
       nir_src *max = nir_tex_get_src(tex, nir_tex_src_max_lod_kk);
-      /* Delegate the mip layer clamping to Metal, then apply bias and clamp
-       * again to ensure we are within expected LOD. */
-      P(ctx, "float2(clamp(")
-      src_to_msl(ctx, texhandle);
-      P(ctx, ".calculate_clamped_lod(");
-      src_to_msl(ctx, sampler);
-      P(ctx, ", ");
-      src_to_msl(ctx, coord);
-      P(ctx, ")");
-      if (bias) {
-         P(ctx, " + ");
-         src_to_msl(ctx, bias);
-      }
+      /* The bias comes before the clamps, so Metal cannot do them. */
+      P(ctx, "float2(clamp(clamp(")
+      unclamped_lod_to_msl(ctx, texhandle, sampler, coord, bias);
       P(ctx, ", ");
       src_to_msl(ctx, min);
       P(ctx, ", ");
       src_to_msl(ctx, max);
-      P(ctx, "), ");
+      P(ctx, "), 0.0f, float(");
       src_to_msl(ctx, texhandle);
-      P(ctx, ".calculate_unclamped_lod(");
-      src_to_msl(ctx, sampler);
-      P(ctx, ", ");
-      src_to_msl(ctx, coord);
-      P(ctx, ")");
+      P(ctx, ".get_num_mip_levels() - 1u)), ");
+      unclamped_lod_to_msl(ctx, texhandle, sampler, coord, bias);
       P(ctx, ");\n");
       break;
    }
