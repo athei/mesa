@@ -254,7 +254,7 @@ struct nir_def *kk_load_raster_data(struct nir_builder *b,
                                     unsigned num_components, unsigned offset_B,
                                     struct nir_def *index_B);
 bool kk_nir_lower_compute_derivatives(nir_shader *nir);
-bool kk_nir_lower_compute_lod_queries(nir_shader *nir);
+bool kk_nir_lower_compute_lod_queries(nir_shader *nir, bool native_lod_bias);
 #define KK_ATOMIC64_BUFFER      0
 #define KK_ATOMIC64_IMAGE       1
 #define KK_ATOMIC64_TIMEOUT     2

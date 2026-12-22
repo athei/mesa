@@ -122,14 +122,17 @@ lower_lod(nir_builder *b, nir_tex_instr *tex, void *data)
       b, tex, nir_texop_sampler_minmax_kk, 3, nir_type_uint32, false, false);
 
    nir_def *lod = nir_tex_gradient_lod(b, tex);
-   nir_def *bias = nir_steal_tex_src(tex, nir_tex_src_bias);
-   if (bias) {
-      nir_def *step =
-         nir_bcsel(b, nir_test_mask(b, nir_channel(b, limits, 0),
-                                    KK_SAMPLER_ROUNDS_MIPS_UP),
-                   nir_imm_float(b, KK_LOD_STEP), nir_imm_float(b, 0.0f));
-      lod = nir_fadd(b, lod, nir_fsub(b, nir_f2f32(b, bias), step));
-   }
+   const bool *native_lod_bias = data;
+   nir_def *bias =
+      *native_lod_bias
+         ? nir_build_texture_query(b, tex, nir_texop_lod_bias, 1,
+                                   nir_type_float32, false, false)
+         : nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_bias));
+   nir_def *step =
+      nir_bcsel(b, nir_test_mask(b, nir_channel(b, limits, 0),
+                                 KK_SAMPLER_ROUNDS_MIPS_UP),
+                nir_imm_float(b, KK_LOD_STEP), nir_imm_float(b, 0.0f));
+   lod = nir_fadd(b, lod, nir_fsub(b, bias, step));
 
    nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
                                              nir_type_int32, false, false);
@@ -168,10 +171,11 @@ kk_nir_lower_compute_derivatives(nir_shader *nir)
 }
 
 bool
-kk_nir_lower_compute_lod_queries(nir_shader *nir)
+kk_nir_lower_compute_lod_queries(nir_shader *nir, bool native_lod_bias)
 {
    if (!has_compute_derivatives(nir))
       return false;
 
-   return nir_shader_tex_pass(nir, lower_lod, nir_metadata_control_flow, NULL);
+   return nir_shader_tex_pass(nir, lower_lod, nir_metadata_control_flow,
+                              &native_lod_bias);
 }
