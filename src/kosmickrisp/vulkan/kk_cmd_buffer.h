@@ -569,6 +569,13 @@ kk_compile_depth_stencil_state(struct kk_device *device,
                                const struct vk_depth_stencil_state *ds,
                                bool has_depth, bool has_stencil);
 
+/* Copies the depth or the stencil of a region between multisampled images of
+ * the same combined format, and leaves the other aspect alone. */
+void kk_meta_copy_multisampled_aspect(struct kk_cmd_buffer *cmd,
+                                      struct kk_image *src,
+                                      struct kk_image *dst,
+                                      const VkImageCopy2 *region);
+
 void kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
 

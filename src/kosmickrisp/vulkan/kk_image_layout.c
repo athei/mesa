@@ -269,7 +269,9 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
 {
    const struct kk_physical_device *pdev = kk_device_physical(dev);
    const struct kk_va_format *supported_format = kk_get_va_format(format);
-   VkImageUsageFlags usage = vk_image_usage(image, image->aspects);
+   /* Depth and stencil are one texture, which needs what either one is used
+    * for. */
+   VkImageUsageFlags usage = image->usage | image->stencil_usage;
    layout->type = vk_image_to_mtl_texture_type(image, usage);
    layout->width_px = image->extent.width / width_scale;
    layout->height_px = image->extent.height / height_scale;
