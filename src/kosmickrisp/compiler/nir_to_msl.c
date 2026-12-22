@@ -8,6 +8,7 @@
 #include "msl_private.h"
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_range_analysis.h"
 
 static const char *
 get_stage_string(mesa_shader_stage stage)
@@ -879,6 +880,138 @@ image_coord_swizzle(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
    texture_src_coord_swizzle(ctx, &instr->src[1], comps, is_cube, is_array);
 }
 
+/* How far an offset can be shifted down without losing bits, at most to
+ * units of 4 bytes. */
+static unsigned
+offset_unit_shift(struct nir_to_msl_ctx *ctx, nir_scalar offset)
+{
+   /* KK_WORKAROUND_22 */
+   if (ctx->disabled_workarounds & BITFIELD64_BIT(22))
+      return 0;
+   return MIN2(nir_def_num_lsb_zero(&ctx->numlsb_ht, offset), 2);
+}
+
+/* As offset_unit_shift, for an access whose offset is aligned like its
+ * address because the base has at least the alignment of a component. */
+static unsigned
+aligned_offset_unit_shift(struct nir_to_msl_ctx *ctx,
+                          nir_intrinsic_instr *instr, nir_src *offset)
+{
+   /* KK_WORKAROUND_22 */
+   if (ctx->disabled_workarounds & BITFIELD64_BIT(22))
+      return 0;
+   const unsigned align =
+      MIN3(nir_intrinsic_align(instr), instr->def.bit_size / 8, 4);
+   return MAX2(util_logbase2(align),
+               offset_unit_shift(ctx, nir_get_scalar(offset->ssa, 0)));
+}
+
+static const char *
+offset_unit_type(unsigned shift)
+{
+   static const char *const types[] = {"uchar", "ushort", "uint"};
+   return types[shift];
+}
+
+/* If the scalar is a 64-bit value shifted left by as much as Metal's compiler
+ * folds into an address, returns the shift, otherwise 0. */
+static unsigned
+index_shift(nir_scalar s)
+{
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ishl)
+      return 0;
+
+   nir_scalar count = nir_scalar_chase_alu_src(s, 1);
+   if (!nir_scalar_is_const(count) || nir_scalar_as_uint(count) > 4)
+      return 0;
+   return nir_scalar_as_uint(count);
+}
+
+static bool
+is_iadd(nir_scalar s)
+{
+   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd;
+}
+
+/* Prints the address of a global access. "base + (index << n)" becomes a
+ * pointer to elements of 1 << n bytes, indexed by the index, and
+ * "base + u2u64(offset)" a pointer indexed by the offset in units of its
+ * known alignment. */
+static void
+global_address_to_msl(struct nir_to_msl_ctx *ctx, nir_src *src,
+                      const char *space)
+{
+   nir_scalar address = nir_get_scalar(src->ssa, 0);
+   uint64_t constant = 0;
+   struct {
+      nir_alu_instr *add;
+      unsigned src;
+   } bases[4];
+   unsigned base_count = 0;
+
+   /* KK_WORKAROUND_22 */
+   const bool enabled = !(ctx->disabled_workarounds & BITFIELD64_BIT(22));
+
+   while (enabled && is_iadd(address)) {
+      nir_alu_instr *add = nir_def_as_alu(address.def);
+      nir_scalar srcs[] = {nir_scalar_chase_alu_src(address, 0),
+                           nir_scalar_chase_alu_src(address, 1)};
+
+      if (nir_scalar_is_const(srcs[1])) {
+         constant += nir_scalar_as_uint(srcs[1]);
+         address = srcs[0];
+         continue;
+      }
+
+      for (unsigned i = 0; i < 2; i++) {
+         if (!nir_scalar_is_alu(srcs[i]))
+            continue;
+
+         nir_alu_instr *index = nir_def_as_alu(srcs[i].def);
+         /* A register is read where it is printed, and may have changed since
+          * the address was computed. */
+         if (is_register(index->src[0].src.ssa) ||
+             is_register(add->src[!i].src.ssa))
+            continue;
+
+         const unsigned scale = index_shift(srcs[i]);
+         unsigned unit = 0;
+         if (index->op == nir_op_u2u64 || index->op == nir_op_i2i64)
+            unit = offset_unit_shift(ctx, nir_scalar_chase_alu_src(srcs[i], 0));
+         if (!scale && !unit)
+            continue;
+
+         if (scale) {
+            P(ctx, "((%s uchar(*)[%u])(", space, 1u << scale);
+         } else {
+            P(ctx, "((%s %s*)(", space, offset_unit_type(unit));
+         }
+         alu_src_to_msl(ctx, add, !i);
+         for (unsigned j = 0; j < base_count; j++) {
+            P(ctx, " + ");
+            alu_src_to_msl(ctx, bases[j].add, bases[j].src);
+         }
+         if (constant)
+            P(ctx, " + %" PRIu64 "ul", constant);
+         P(ctx, ") + (");
+         alu_src_to_msl(ctx, index, 0);
+         if (unit)
+            P(ctx, " >> %uu", unit);
+         P(ctx, "))");
+         return;
+      }
+
+      const unsigned next = is_iadd(srcs[0]) ? 0 : 1;
+      if (!is_iadd(srcs[next]) || base_count == ARRAY_SIZE(bases) ||
+          is_register(add->src[!next].src.ssa))
+         break;
+      bases[base_count].add = add;
+      bases[base_count++].src = !next;
+      address = srcs[next];
+   }
+   src_to_msl(ctx, src);
+}
+
 /* Non-packed types have stricter alignment requirements that packed types.
  * This helps us build a packed format for storage.
  */
@@ -904,13 +1037,30 @@ src_to_packed_load(struct nir_to_msl_ctx *ctx, nir_src *src,
                    const char *addressing, const char *type,
                    uint32_t component_count)
 {
+   const char *space = strstr(addressing, "constant") ? "constant" : "device";
    if (component_count == 1) {
       P(ctx, "*(%s %s*)(", addressing, type);
    } else {
       P(ctx, "%s(*(%s packed_%s*)", type, addressing, type);
    }
-   src_to_msl(ctx, src);
+   global_address_to_msl(ctx, src, space);
    P(ctx, ")");
+}
+
+/* Prints src[0] + src[1], a 64-bit address and a 32-bit offset. */
+static void
+offset_address_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
+                      const char *space)
+{
+   const unsigned shift = aligned_offset_unit_shift(ctx, instr, &instr->src[1]);
+
+   if (shift)
+      P(ctx, "(%s %s*)", space, offset_unit_type(shift));
+   src_to_msl(ctx, &instr->src[0]);
+   P(ctx, shift ? " + (" : " + ");
+   src_to_msl(ctx, &instr->src[1]);
+   if (shift)
+      P(ctx, " >> %uu)", shift);
 }
 
 /* Non-packed types have stricter alignment requirements that packed types.
@@ -918,18 +1068,19 @@ src_to_packed_load(struct nir_to_msl_ctx *ctx, nir_src *src,
  * non-packed type for Metal usage.
  */
 static void
-src_to_packed_load_offset(struct nir_to_msl_ctx *ctx, nir_src *src,
-                          nir_src *offset, const char *addressing,
-                          const char *type, uint32_t component_count)
+src_to_packed_load_offset(struct nir_to_msl_ctx *ctx,
+                          nir_intrinsic_instr *instr, const char *addressing,
+                          const char *type)
 {
+   const uint32_t component_count = instr->def.num_components;
+
    if (component_count == 1) {
       P(ctx, "*(%s %s*)((", addressing, type);
    } else {
       P(ctx, "%s(*(%s packed_%s*)(", type, addressing, type);
    }
-   src_to_msl(ctx, src);
-   P(ctx, " + ");
-   src_to_msl(ctx, offset);
+   offset_address_to_msl(ctx, instr,
+                         strstr(addressing, "constant") ? "constant" : "device");
    P(ctx, "))");
 }
 
@@ -946,7 +1097,7 @@ src_to_packed_store(struct nir_to_msl_ctx *ctx, nir_src *src,
    } else {
       P_IND(ctx, "(*(%s packed_%s*)", addressing, type);
    }
-   src_to_msl(ctx, src);
+   global_address_to_msl(ctx, src, "device");
    P(ctx, ")");
 }
 
@@ -997,11 +1148,13 @@ atomic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
       P(ctx, "%s_explicit((%s atomic_%s*)", atomic_op, scope,
         msl_type_for_def(ctx->types, &instr->def));
    }
-   if (shared)
+   if (shared) {
       P(ctx, "&shared_data[%u + ", nir_intrinsic_base(instr));
-   src_to_msl(ctx, &instr->src[0]);
-   if (shared)
+      src_to_msl(ctx, &instr->src[0]);
       P(ctx, "]");
+   } else {
+      global_address_to_msl(ctx, &instr->src[0], scope);
+   }
    P(ctx, ", ");
    src_to_msl(ctx, &instr->src[1]);
    P(ctx, ", %s", mem_order);
@@ -1019,11 +1172,13 @@ atomic_swap_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
    P_IND(ctx, "%s ta%d = ", type, instr->def.index);
    src_to_msl(ctx, &instr->src[1]);
    P(ctx, "; %s_explicit((%s atomic_%s*)", atomic_op, scope, type);
-   if (shared)
+   if (shared) {
       P(ctx, "&shared_data[%u + ", nir_intrinsic_base(instr));
-   src_to_msl(ctx, &instr->src[0]);
-   if (shared)
+      src_to_msl(ctx, &instr->src[0]);
       P(ctx, "]");
+   } else {
+      global_address_to_msl(ctx, &instr->src[0], scope);
+   }
    P(ctx, ", ");
    P(ctx, "&ta%d, ", instr->def.index);
    src_to_msl(ctx, &instr->src[2]);
@@ -1171,15 +1326,27 @@ bounded_load_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
       assert(instr->num_components == 1u &&
              "We can only do single component with atomics");
       P(ctx, "atomic_load_explicit((%s atomic_%s*)(", qualifier, type);
-      src_to_msl(ctx, &instr->src[0]);
-      P(ctx, " + ");
-      src_to_msl(ctx, &instr->src[1]);
+      offset_address_to_msl(ctx, instr, "device");
       P(ctx, "), memory_order_relaxed)");
    } else {
-      src_to_packed_load_offset(ctx, &instr->src[0], &instr->src[1], qualifier,
-                                type, instr->def.num_components);
+      src_to_packed_load_offset(ctx, instr, qualifier, type);
    }
    P(ctx, " : %s(0);\n", type);
+}
+
+static void
+load_constant_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+{
+   const unsigned base = nir_intrinsic_base(instr);
+   unsigned shift = aligned_offset_unit_shift(ctx, instr, &instr->src[0]);
+   if (base)
+      shift = MIN2(shift, ffs(base) - 1);
+
+   P(ctx, "*(constant %s*)((constant %s*)constant_data + %u + (",
+     msl_type_for_def(ctx->types, &instr->def), offset_unit_type(shift),
+     base >> shift);
+   src_to_msl(ctx, &instr->src[0]);
+   P(ctx, " >> %uu));\n", shift);
 }
 
 static void
@@ -1448,7 +1615,7 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
          assert(instr->num_components == 1u &&
                 "We can only do single component with atomics");
          P(ctx, "atomic_load_explicit((%s atomic_%s*)", qualifier, type);
-         src_to_msl(ctx, &instr->src[0]);
+         global_address_to_msl(ctx, &instr->src[0], "device");
          P(ctx, ", memory_order_relaxed);\n");
       } else {
          src_to_packed_load(ctx, &instr->src[0], qualifier, type,
@@ -1473,9 +1640,8 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
          global_access_qualifier(ctx, nir_intrinsic_access(instr)));
       break;
    case nir_intrinsic_load_global_constant_offset: {
-      src_to_packed_load_offset(ctx, &instr->src[0], &instr->src[1], "constant",
-                                msl_type_for_def(ctx->types, &instr->def),
-                                instr->def.num_components);
+      src_to_packed_load_offset(ctx, instr, "constant",
+                                msl_type_for_def(ctx->types, &instr->def));
       P(ctx, ";\n");
       break;
    }
@@ -1499,7 +1665,7 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
          assert(instr->num_components == 1u &&
                 "We can only do single component with atomics");
          P_IND(ctx, "atomic_store_explicit((%s atomic_%s*)", qualifier, type);
-         src_to_msl(ctx, &instr->src[1]);
+         global_address_to_msl(ctx, &instr->src[1], "device");
          P(ctx, ", ")
          src_to_packed(ctx, &instr->src[0], type,
                        instr->src[0].ssa->num_components);
@@ -1621,10 +1787,7 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       P(ctx, ";\n");
       break;
    case nir_intrinsic_load_constant:
-      P(ctx, "*(constant %s*)((constant uchar *)constant_data + %u + ",
-        msl_type_for_def(ctx->types, &instr->def), nir_intrinsic_base(instr));
-      src_to_msl(ctx, &instr->src[0]);
-      P(ctx, ");\n");
+      load_constant_to_msl(ctx, instr);
       break;
    case nir_intrinsic_load_scratch:
       P(ctx, "*(thread %s*)&scratch[",
@@ -2701,6 +2864,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
       .disabled_workarounds = options->disabled_workarounds,
    };
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   _mesa_pointer_hash_table_init(&ctx.numlsb_ht, NULL);
    msl_gather_info(&ctx, options);
 
    P(&ctx, "// Generated by Mesa compiler\n");
@@ -2749,6 +2913,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
    ctx.indentlevel--;
    P(&ctx, "}\n");
    char *ret = ctx.text->buf;
+   _mesa_hash_table_fini(&ctx.numlsb_ht, NULL);
    _mesa_hash_table_destroy(ctx.types, NULL);
    ralloc_steal(options->mem_ctx, ctx.text->buf);
    ralloc_free(ctx.text);

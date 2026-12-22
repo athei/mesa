@@ -49,6 +49,37 @@ info on what was updated.
 Workarounds
 ===========
 
+KK_WORKAROUND_22
+----------------
+| macOS version: 27.3 (26C62)
+| Metal ticket: FB25499479 (@nivogli)
+| Metal ticket status: Waiting resolution
+| CTS test failure:
+| Comments:
+
+When a 32-bit value is shifted left, or multiplied by a power of two, and then
+widened and added to a 64-bit address, the MSL compiler may keep the bits the
+shift drops. Seen on M5 when the value comes from a select or a branch with a
+subtraction on one side, e.g. ``b ? x : max(x, 255u) - 223u``. The widening does
+not have to be spelled out, adding the 32-bit offset to a pointer or to a
+``ulong`` address is enough. Loads return 0 and stores are dropped. A GDeflate
+decoder that reads its lookup tables this way never ends.
+
+The same happens when the index is masked instead and shifted after it was
+widened, ``base + (ulong(x & 0x3fffffffu) << 2)``. Both forms go wrong for shifts
+of 1 to 4. Shifts of 5 to 7 are right with loads of 4 and 8 bytes, so the
+addresses of texture handles, 32 or 64 bytes apart, need no workaround.
+
+Shift the offset back down in 32 bits and index a pointer to elements of that
+size instead, ``(device uint*)(base) + (offset >> 2u)``. The offset must be known
+to be a multiple of the element size, so offsets into tables of 8-bit values,
+and offsets added to a global address without known zero low bits, are left
+alone. An index that is shifted in 64 bits indexes a pointer to arrays of
+``1 << n`` bytes, ``(device uchar(*)[4])(base) + ulong(x)``.
+
+| Log:
+| 2026-12-22: Workaround implemented
+
 KK_WORKAROUND_20
 ----------------
 | macOS version: 26
