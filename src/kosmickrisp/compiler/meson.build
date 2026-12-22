@@ -9,6 +9,7 @@ libmsl_compiler_files = files(
     'msl_nir_gather_common.c',
     'msl_nir_lower_common.c',
     'msl_nir_lower_input_attachments.c',
+    'msl_nir_lower_nesting.c',
     'msl_nir_lower_subgroups.c',
 )
 
