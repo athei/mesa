@@ -281,10 +281,10 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
    sampler->lod_min_fp16 = _mesa_float_to_half(pCreateInfo->minLod);
    sampler->lod_max_fp16 = _mesa_float_to_half(pCreateInfo->maxLod);
 
-   /* When LOD bias is natively supported, pass 0 for any pre-compiled shaders
-    * that still lower it */
-   sampler->lod_bias =
-      pdev->info.gpu_apple_family < 10 ? sampler_lod_bias(pCreateInfo) : 0.0f;
+   /* Where the sampler has the bias, only compute LOD queries and precompiled
+    * shaders read this. The latter lower the bias from here on every GPU, so
+    * they must not sample: the bias would count twice. */
+   sampler->lod_bias = sampler_lod_bias(pCreateInfo);
 
    sampler->minmax_flags =
       (pCreateInfo->minFilter == VK_FILTER_LINEAR
