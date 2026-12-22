@@ -40,6 +40,38 @@ is_border_color_custom(VkBorderColor color)
           color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
 }
 
+/* Metal's nearest mip filter takes the lower of two equally near levels. D3D
+ * takes the upper one, which Vulkan allows, and so does Metal with one step
+ * more of LOD. The bias comes before the clamps, so both have the step. It
+ * also ends magnification earlier, so the filters have to be the same. Shaders
+ * that emulate a reduction round by themselves.
+ */
+static bool
+rounds_mips_up(const struct VkSamplerCreateInfo *sampler_info)
+{
+   const VkSamplerReductionModeCreateInfo *reduction_info =
+      vk_find_struct_const(sampler_info->pNext,
+                           SAMPLER_REDUCTION_MODE_CREATE_INFO);
+
+   return sampler_info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+          !sampler_info->unnormalizedCoordinates &&
+          sampler_info->minFilter == sampler_info->magFilter &&
+          (!reduction_info || reduction_info->reductionMode ==
+                                 VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE);
+}
+
+static float
+sampler_lod_step(const struct VkSamplerCreateInfo *sampler_info)
+{
+   return rounds_mips_up(sampler_info) ? KK_LOD_STEP : 0.0f;
+}
+
+static float
+sampler_lod_bias(const struct VkSamplerCreateInfo *sampler_info)
+{
+   return sampler_info->mipLodBias + sampler_lod_step(sampler_info);
+}
+
 static struct mtl_sampler_packed
 pack_sampler_info(const struct kk_physical_device *pdev,
                   const struct VkSamplerCreateInfo *sampler_info,
@@ -75,8 +107,9 @@ pack_sampler_info(const struct kk_physical_device *pdev,
       sampler_info->anisotropyEnable
          ? util_next_power_of_two(MAX2(sampler_info->maxAnisotropy, 1))
          : 1u;
-   float lod_bias =
-      pdev->info.gpu_apple_family >= 10 ? sampler_info->mipLodBias : 0.0f;
+   float lod_bias = pdev->info.gpu_apple_family >= 10
+                       ? sampler_lod_bias(sampler_info)
+                       : 0.0f;
 
    enum mtl_sampler_reduction_mode reduction_mode =
       MTL_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
@@ -106,8 +139,8 @@ pack_sampler_info(const struct kk_physical_device *pdev,
       .reduction_mode = reduction_mode,
       .compare_func = compare,
       .lod_bias = lod_bias,
-      .min_lod = sampler_info->minLod,
-      .max_lod = sampler_info->maxLod,
+      .min_lod = sampler_info->minLod + sampler_lod_step(sampler_info),
+      .max_lod = sampler_info->maxLod + sampler_lod_step(sampler_info),
       .max_anisotropy = max_anisotropy,
       .normalized_coordinates = !sampler_info->unnormalizedCoordinates,
    };
@@ -251,7 +284,7 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
    /* When LOD bias is natively supported, pass 0 for any pre-compiled shaders
     * that still lower it */
    sampler->lod_bias =
-      pdev->info.gpu_apple_family < 10 ? pCreateInfo->mipLodBias : 0.0f;
+      pdev->info.gpu_apple_family < 10 ? sampler_lod_bias(pCreateInfo) : 0.0f;
 
    sampler->minmax_flags =
       (pCreateInfo->minFilter == VK_FILTER_LINEAR
@@ -271,7 +304,8 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
           : 0) |
       ((pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT)
           ? KK_SAMPLER_NON_SEAMLESS_CUBE
-          : 0);
+          : 0) |
+      (rounds_mips_up(pCreateInfo) ? KK_SAMPLER_ROUNDS_MIPS_UP : 0);
 
    const VkSamplerReductionModeCreateInfo *reduction_info =
       vk_find_struct_const(pCreateInfo->pNext,

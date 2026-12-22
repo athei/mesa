@@ -93,6 +93,17 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+nir_def *
+kk_nir_sampled_level(nir_builder *b, nir_def *flags, nir_def *lod)
+{
+   nir_def *half_up = nir_fadd_imm(b, lod, 0.5);
+   nir_def *nearest = nir_bcsel(
+      b, nir_test_mask(b, flags, KK_SAMPLER_ROUNDS_MIPS_UP),
+      nir_ffloor(b, half_up), nir_fadd_imm(b, nir_fceil(b, half_up), -1.0));
+   return nir_bcsel(b, nir_test_mask(b, flags, KK_SAMPLER_MINMAX_MIP_LINEAR),
+                    lod, nearest);
+}
+
 static bool
 lower_lod(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -107,13 +118,19 @@ lower_lod(nir_builder *b, nir_tex_instr *tex, void *data)
    nir_tex_instr_add_src(tex, nir_tex_src_ddy,
                          quad_derivative(b, coord, true, false));
 
-   nir_def *lod = nir_tex_gradient_lod(b, tex);
-   nir_def *bias = nir_steal_tex_src(tex, nir_tex_src_bias);
-   if (bias)
-      lod = nir_fadd(b, lod, nir_f2f32(b, bias));
-
    nir_def *limits = nir_build_texture_query(
       b, tex, nir_texop_sampler_minmax_kk, 3, nir_type_uint32, false, false);
+
+   nir_def *lod = nir_tex_gradient_lod(b, tex);
+   nir_def *bias = nir_steal_tex_src(tex, nir_tex_src_bias);
+   if (bias) {
+      nir_def *step =
+         nir_bcsel(b, nir_test_mask(b, nir_channel(b, limits, 0),
+                                    KK_SAMPLER_ROUNDS_MIPS_UP),
+                   nir_imm_float(b, KK_LOD_STEP), nir_imm_float(b, 0.0f));
+      lod = nir_fadd(b, lod, nir_fsub(b, nir_f2f32(b, bias), step));
+   }
+
    nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
                                              nir_type_int32, false, false);
 
@@ -123,11 +140,7 @@ lower_lod(nir_builder *b, nir_tex_instr *tex, void *data)
    level = nir_fclamp(b, level, nir_imm_float(b, 0.0f),
                       nir_i2f32(b, nir_iadd_imm(b, levels, -1)));
 
-   nir_def *mip_linear = nir_test_mask(b, nir_channel(b, limits, 0),
-                                       KK_SAMPLER_MINMAX_MIP_LINEAR);
-   nir_def *nearest = nir_fadd_imm(
-      b, nir_fceil(b, nir_fadd_imm(b, level, 0.5)), -1.0);
-   level = nir_bcsel(b, mip_linear, level, nearest);
+   level = kk_nir_sampled_level(b, nir_channel(b, limits, 0), level);
 
    nir_def_replace(&tex->def, nir_vec2(b, level, lod));
    return true;

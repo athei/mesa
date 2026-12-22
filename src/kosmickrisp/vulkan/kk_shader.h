@@ -231,6 +231,16 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
 #define KK_SAMPLER_COMPARE_OP_SHIFT 6
 #define KK_SAMPLER_COMPARE_OP_MASK  0x7
 #define KK_SAMPLER_NON_SEAMLESS_CUBE 0x200
+/* The sampler has KK_LOD_STEP added to its LOD bias and its LOD clamps. The
+ * clamps in the descriptor do not have it. */
+#define KK_SAMPLER_ROUNDS_MIPS_UP 0x400
+/* The GPU keeps LODs in steps of this, rounded down */
+#define KK_LOD_STEP (1.0f / 64.0f)
+
+/* The level a sampler with these flags reads at a clamped LOD */
+struct nir_def *kk_nir_sampled_level(struct nir_builder *b,
+                                     struct nir_def *flags,
+                                     struct nir_def *lod);
 
 #define KK_IMAGE_FLAG_UNORM_DEPTH 0x1
 
