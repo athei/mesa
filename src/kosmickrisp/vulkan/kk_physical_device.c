@@ -21,6 +21,7 @@
 
 #include "util/disk_cache.h"
 #include "util/mesa-blake3.h"
+#include "util/timespec.h"
 #include "git_sha1.h"
 
 #include "vulkan/wsi/wsi_common.h"
@@ -1054,9 +1055,25 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
                        sizeof(instance->driver_build_sha));
 
-   _mesa_blake3_update(&blake3_ctx,
-                       &instance->drirc.misc.position_always_invariant,
-                       sizeof(instance->drirc.misc.position_always_invariant));
+   /* What else the shaders depend on: the GPU family, macOS, which decides
+    * the MSL version and the workarounds, and the options. Cached shaders
+    * outlive the process and a macOS update, so this takes the build of macOS
+    * and every option, not only those that change shaders today. */
+   blake3_hash options;
+   driComputeOptionsBlake3(&instance->drirc.options, options);
+   _mesa_blake3_update(&blake3_ctx, options, sizeof(options));
+   _mesa_blake3_update(&blake3_ctx, &kk_mesa_debug_flags,
+                       sizeof(kk_mesa_debug_flags));
+   _mesa_blake3_update(&blake3_ctx, &kk_mesa_experimental_flags,
+                       sizeof(kk_mesa_experimental_flags));
+   _mesa_blake3_update(&blake3_ctx, &pdev->settings.disabled_workarounds,
+                       sizeof(pdev->settings.disabled_workarounds));
+   _mesa_blake3_update(&blake3_ctx, &pdev->info.gpu_apple_family,
+                       sizeof(pdev->info.gpu_apple_family));
+
+   char os_build[32] = {0};
+   const bool has_os_build = ns_get_os_build(os_build, sizeof(os_build));
+   _mesa_blake3_update(&blake3_ctx, os_build, sizeof(os_build));
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
@@ -1064,6 +1081,26 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    STATIC_ASSERT(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
    memcpy(pdev->vk.properties.pipelineCacheUUID, blake3, VK_UUID_SIZE);
    memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
+
+#ifdef ENABLE_SHADER_CACHE
+   /* Entries from before a macOS update could not be told apart */
+   if (!has_os_build)
+      return;
+
+   char renderer[16];
+   snprintf(renderer, sizeof(renderer), "kk_apple%u",
+            pdev->info.gpu_apple_family);
+
+   char driver_id[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(driver_id, blake3);
+
+   pdev->vk.disk_cache = disk_cache_create(renderer, driver_id, 0);
+
+   /* A program that ends right after it created many pipelines loses the
+    * last entries rather than hang in vkDestroyInstance */
+   if (pdev->vk.disk_cache)
+      disk_cache_limit_destroy(pdev->vk.disk_cache, 2ull * NSEC_PER_SEC);
+#endif
 }
 
 static void
@@ -1346,6 +1383,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    return VK_SUCCESS;
 
 fail_disk_cache:
+   kk_physical_device_free_disk_cache(pdev);
    vk_physical_device_finish(&pdev->vk);
 fail_mtl_dev:
    mtl_release(pdev->mtl_dev_handle);
