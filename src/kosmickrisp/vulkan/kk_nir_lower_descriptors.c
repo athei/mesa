@@ -78,6 +78,15 @@ load_per_draw(nir_builder *b, unsigned num_components, unsigned bit_size,
    return load_speculatable(b, num_components, bit_size, addr, align);
 }
 
+/* The viewport index as the shader wrote it, or 0 if there is no such viewport,
+ * which is what D3D takes then (D3D11.3 15.8.1) */
+static nir_def *
+valid_viewport_index(nir_builder *b, nir_def *index)
+{
+   return nir_bcsel(b, nir_ult_imm(b, index, KK_MAX_VIEWPORTS), index,
+                    nir_imm_int(b, 0));
+}
+
 /* helper macro for computing root descriptor byte offsets */
 #define kk_root_descriptor_offset(member)                                      \
    offsetof(struct kk_root_descriptor_table, member)
@@ -495,8 +504,8 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
       unsigned offset = kk_root_descriptor_offset(draw.viewport_z_range);
       assert((offset & 3) == 0 && "aligned");
       b->cursor = nir_instr_remove(&intrin->instr);
-      nir_def *vp_offset =
-         nir_imul_imm(b, intrin->src[0].ssa, sizeof(float) * 2u);
+      nir_def *vp = valid_viewport_index(b, intrin->src[0].ssa);
+      nir_def *vp_offset = nir_imul_imm(b, vp, sizeof(float) * 2u);
       nir_def *root_offset = nir_iadd_imm(b, vp_offset, offset);
       nir_def *val = load_root(b, 2, 32, root_offset, 4);
       nir_def_rewrite_uses(&intrin->def, val);
