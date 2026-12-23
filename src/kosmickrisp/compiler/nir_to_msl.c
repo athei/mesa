@@ -1313,7 +1313,8 @@ bounded_load_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
                     const char *qualifier)
 {
    const char *type = msl_type_for_def(ctx->types, &instr->def);
-   unsigned last = instr->def.num_components * instr->def.bit_size / 8 - 1;
+   const unsigned num_components = instr->def.num_components;
+   unsigned last = num_components * instr->def.bit_size / 8 - 1;
 
    if (last == 0) {
       src_to_msl(ctx, &instr->src[1]);
@@ -1326,11 +1327,24 @@ bounded_load_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
    src_to_msl(ctx, &instr->src[2]);
    P(ctx, " ? ");
    if (nir_intrinsic_access(instr) & ACCESS_ATOMIC) {
-      assert(instr->num_components == 1u &&
-             "We can only do single component with atomics");
-      P(ctx, "atomic_load_explicit((%s atomic_%s*)(", qualifier, type);
-      offset_address_to_msl(ctx, instr, "device");
-      P(ctx, "), memory_order_relaxed)");
+      /* The components are elements of the pointer, so that their offset is
+       * not added to the 32-bit one, which could wrap around. Each one
+       * is a load of its own, so those that nothing reads are 0 instead. */
+      const nir_component_mask_t read = nir_def_components_read(&instr->def);
+      P(ctx, "%s(", type);
+      for (unsigned i = 0; i < num_components; i++) {
+         if (i)
+            P(ctx, ", ");
+         if (!(read & BITFIELD_BIT(i))) {
+            P(ctx, "0");
+            continue;
+         }
+         P(ctx, "atomic_load_explicit((%s atomic_%s*)(", qualifier,
+           msl_component_type_for_def(ctx->types, &instr->def));
+         offset_address_to_msl(ctx, instr, "device");
+         P(ctx, ") + %u, memory_order_relaxed)", i);
+      }
+      P(ctx, ")");
    } else {
       src_to_packed_load_offset(ctx, instr, qualifier, type);
    }
