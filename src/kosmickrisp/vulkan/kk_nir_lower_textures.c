@@ -196,12 +196,177 @@ lower_image(nir_builder *b, nir_instr *instr)
    return false;
 }
 
+/* Whether an invocation can run b after a: later in the shader and not on the
+ * other side of an if, or again in a loop that has both. */
+static bool
+can_follow(const nir_instr *a, const nir_instr *b)
+{
+   bool apart = false;
+   for (nir_cf_node *node = a->block->cf_node.parent; node;
+        node = node->parent) {
+      if (b->block->index < nir_cf_node_cf_tree_first(node)->index ||
+          b->block->index > nir_cf_node_cf_tree_last(node)->index)
+         continue;
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         uint32_t other =
+            nir_if_first_else_block(nir_cf_node_as_if(node))->index;
+         apart |= (a->block->index < other) != (b->block->index < other);
+      }
+   }
+   return !apart && a->index < b->index;
+}
+
+/* Whether the 32-bit value has none of the bits, as far as shifts to the left
+ * and masks tell. */
+static bool
+bits_clear(nir_scalar s, uint32_t bits)
+{
+   if (nir_scalar_is_const(s))
+      return !(nir_scalar_as_uint(s) & bits);
+   nir_op op = nir_scalar_is_alu(s) ? nir_scalar_alu_op(s) : nir_op_mov;
+   if (op != nir_op_ior && op != nir_op_iand && op != nir_op_ishl)
+      return !bits;
+
+   nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+   if (op == nir_op_ior)
+      return bits_clear(x, bits) && bits_clear(y, bits);
+   if (op == nir_op_iand)
+      return bits_clear(x, bits) || bits_clear(y, bits);
+   return nir_scalar_is_const(y) &&
+          bits_clear(x, bits >> (nir_scalar_as_uint(y) & 31));
+}
+
+/* Splits a 32-bit sum into its constant part and the rest, which has no def if
+ * the whole value is constant. Compilers write a sum without a carry as an
+ * ior. */
+static nir_scalar
+chase_offset(nir_scalar s, uint32_t *offset)
+{
+   *offset = 0;
+   while (nir_scalar_is_alu(s) && (nir_scalar_alu_op(s) == nir_op_iadd ||
+                                   nir_scalar_alu_op(s) == nir_op_ior)) {
+      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(x))
+         SWAP(x, y);
+      if (!nir_scalar_is_const(y) ||
+          (nir_scalar_alu_op(s) == nir_op_ior &&
+           !bits_clear(x, nir_scalar_as_uint(y))))
+         return s;
+      *offset += nir_scalar_as_uint(y);
+      s = x;
+   }
+   if (!nir_scalar_is_const(s))
+      return s;
+   *offset += nir_scalar_as_uint(s);
+   return (nir_scalar){0};
+}
+
+/* Whether the values are a constant apart. In a loop what they have in common
+ * may change from one turn to the next, but a store in a loop can follow itself
+ * and is fenced for that. */
+static bool
+always_differ(nir_def *a, nir_def *b, unsigned comp)
+{
+   uint32_t offset_a, offset_b;
+   nir_scalar rest_a = chase_offset(nir_scalar_resolved(a, comp), &offset_a);
+   nir_scalar rest_b = chase_offset(nir_scalar_resolved(b, comp), &offset_b);
+   return a->bit_size == 32 && b->bit_size == 32 &&
+          nir_scalar_equal(rest_a, rest_b) && offset_a != offset_b;
+}
+
+/* Whether the stores are to one texel of one image, as far as the shader says.
+ * Two descriptors are taken for two images: the order of stores to one image
+ * through both is not kept. Descriptors differ if their variables do, unless
+ * both are Aliased, or if their indices into one variable do. */
+static bool
+may_be_same_texel(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
+{
+   nir_variable *var_a = nir_intrinsic_get_var(a, 0);
+   nir_variable *var_b = nir_intrinsic_get_var(b, 0);
+   if (var_a != var_b &&
+       ((var_a->data.access | var_b->data.access) & ACCESS_RESTRICT))
+      return false;
+
+   nir_deref_instr *deref_a = nir_src_as_deref(a->src[0]);
+   nir_deref_instr *deref_b = nir_src_as_deref(b->src[0]);
+   if (var_a == var_b && deref_a->deref_type == nir_deref_type_array &&
+       always_differ(deref_a->arr.index.ssa, deref_b->arr.index.ssa, 0))
+      return false;
+
+   for (unsigned i = 0; i < nir_image_intrinsic_coord_components(a); i++)
+      if (i < nir_image_intrinsic_coord_components(b) &&
+          always_differ(a->src[1].ssa, b->src[1].ssa, i))
+         return false;
+   return true;
+}
+
+static void
+collect_image_stores(nir_function_impl *impl, struct util_dynarray *stores)
+{
+   util_dynarray_clear(stores);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_image_deref_store &&
+             nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
+            util_dynarray_append(stores, intr);
+      }
+   }
+}
+
+/* Metal can keep the first of two stores an invocation makes to a texel unless
+ * a texture fence is between them. Vulkan orders them by program order. Only a
+ * read_write texture can be fenced, so an image whose store another one can
+ * follow is no longer write-only, nor is that store: fence_image() fences it.
+ * Images the shader reads are fenced after every store already. Texel buffers
+ * keep the last store without a fence. Run after nir_opt_access and before
+ * descriptors are lowered, while stores name their variable, and after push
+ * constants are lowered: each store loads the base of its descriptor's index
+ * on its own, often from one, and nir_opt_cse() merges only lowered loads. */
+bool
+kk_nir_order_image_stores(nir_shader *nir)
+{
+   struct util_dynarray stores = UTIL_DYNARRAY_INIT;
+   collect_image_stores(nir_shader_get_entrypoint(nir), &stores);
+   bool progress = false;
+   if (util_dynarray_num_elements(&stores, nir_intrinsic_instr *) > 1)
+      NIR_PASS(progress, nir, nir_opt_cse);
+
+   /* The pass may have replaced the shader's instructions. */
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   collect_image_stores(impl, &stores);
+   nir_metadata_require(impl,
+                        nir_metadata_block_index | nir_metadata_instr_index);
+   util_dynarray_foreach(&stores, nir_intrinsic_instr *, first) {
+      util_dynarray_foreach(&stores, nir_intrinsic_instr *, next) {
+         if (can_follow(&(*first)->instr, &(*next)->instr) &&
+             may_be_same_texel(*first, *next)) {
+            nir_intrinsic_get_var(*first, 0)->data.access &=
+               ~ACCESS_NON_READABLE;
+            nir_intrinsic_set_access(
+               *first, nir_intrinsic_access(*first) & ~ACCESS_NON_READABLE);
+            progress = true;
+            break;
+         }
+      }
+   }
+   util_dynarray_fini(&stores);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 static bool
 fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    b->cursor = nir_after_instr(&intr->instr);
 
-   /* If the image is write-only, there is no fencing needed */
+   /* A store to a write-only image needs a fence only for a later store,
+    * see kk_nir_order_image_stores(). */
    if (nir_intrinsic_has_access(intr) &&
        (nir_intrinsic_access(intr) & ACCESS_NON_READABLE)) {
       return false;
