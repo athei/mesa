@@ -95,6 +95,7 @@ bool msl_nir_lower_sample_shading(nir_shader *nir);
 void msl_nir_lower_clip_cull_distance(nir_shader *nir,
                                       unsigned num_cull_distances);
 bool msl_nir_lower_instance_id(nir_shader *nir);
+bool msl_nir_lower_vs_depth_bias(nir_shader *nir);
 bool msl_nir_lower_vs_disabled_depth_clamp_clip(nir_shader *nir);
 bool msl_nir_lower_fs_combined_depth_clamp_clip(nir_shader *nir);
 bool msl_nir_lower_multisample_alpha(nir_shader *s, bool alpha_to_coverage,
