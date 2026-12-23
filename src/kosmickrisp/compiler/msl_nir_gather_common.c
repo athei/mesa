@@ -22,3 +22,20 @@ msl_gather_uses_per_draw_data(nir_shader *nir)
    return nir_shader_intrinsics_pass(nir, uses_per_draw_data, nir_metadata_all,
                                      NULL);
 }
+
+static bool
+is_image_atomic(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                UNUSED void *data)
+{
+   return intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
+          intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap ||
+          (intr->intrinsic == nir_intrinsic_bindless_image_store &&
+           (nir_intrinsic_access(intr) & ACCESS_ATOMIC));
+}
+
+bool
+msl_gather_uses_image_atomics(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, is_image_atomic, nir_metadata_all,
+                                     NULL);
+}
