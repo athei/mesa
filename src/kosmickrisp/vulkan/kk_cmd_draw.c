@@ -871,8 +871,9 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
 
       if (dyn->rs.depth_clamp_enable ||
           vk_rasterization_state_depth_clip_enable(&dyn->rs)) {
-         viewports[i].znear = vp->minDepth;
-         viewports[i].zfar = vp->maxDepth;
+         double offset = cmd->state.gfx.depth_bias_offset;
+         viewports[i].znear = vp->minDepth + offset;
+         viewports[i].zfar = vp->maxDepth + offset;
       } else {
          /* When clamp and clip are disabled, we set the viewport Z range to
           * [0, 1] to disable hardware clamping. The viewport transform will be
@@ -953,13 +954,16 @@ kk_stats_gs_counts(struct kk_cmd_buffer *cmd)
                                     stats->addr[KK_STAT_C_PRIMITIVES]);
 }
 
-/* The GS output primitive if one is bound, otherwise the input topology */
+/* The output primitive of the GS or else the tessellator if one is bound,
+ * otherwise the input topology */
 static enum mesa_prim
 kk_rast_prim(struct kk_cmd_buffer *cmd)
 {
    const struct poly_gs_info *gs = kk_gs_info(cmd);
    if (gs)
       return gs->mode;
+   if (cmd->state.shaders[MESA_SHADER_TESS_EVAL])
+      return cmd->state.gfx.tess.prim;
 
    return vk_topology_to_mesa(
       cmd->vk.dynamic_graphics_state.ia.primitive_topology);
@@ -1566,6 +1570,70 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
    return kk_pool_upload(cmd, &params, sizeof(params), 8).gpu;
 }
 
+/* Metal counts the constant factor in units of the depth format, and on
+ * D32_SFLOAT the unit follows the exponent of the primitive's largest depth.
+ * The unit of a forced UNORM bias is the same for every depth, so its constant
+ * part is an offset to the depth range of the viewports. Clip mode clips before
+ * the viewport transform, so it does not see the moved range, and shaders write
+ * depth without it.
+ *
+ * With depth clip off, Metal would clamp to the moved range: the bias keeps
+ * the unit of the format.
+ */
+static void
+kk_flush_depth_bias(struct kk_cmd_buffer *cmd)
+{
+   struct kk_graphics_state *gfx = &cmd->state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   VkFormat format = gfx->render.depth_att.vk_format;
+   float constant = 0.0f, slope = 0.0f, clamp = 0.0f, offset = 0.0f;
+
+   if (dyn->rs.depth_bias.enable) {
+      constant = dyn->rs.depth_bias.constant_factor;
+      slope = dyn->rs.depth_bias.slope_factor;
+      clamp = dyn->rs.depth_bias.clamp;
+   }
+
+   /* Metal does not bias points and lines */
+   if (dyn->rs.depth_bias.representation ==
+          VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT &&
+       (format == VK_FORMAT_D32_SFLOAT ||
+        format == VK_FORMAT_D32_SFLOAT_S8_UINT) &&
+       vk_rasterization_state_depth_clip_enable(&dyn->rs) &&
+       u_reduced_prim(kk_rast_prim(cmd)) == MESA_PRIM_TRIANGLES) {
+      /* The smallest D24 value above 0, as D3D has it. Vulkan allows any unit
+       * up to 2^-23 without depthBiasExact. */
+      offset = CLAMP(constant, -FLT_MAX, FLT_MAX) * (1.0f / 0xffffff);
+      constant = 0.0f;
+
+      /* The clamp applies to the sum of both parts */
+      if (clamp > 0.0f || clamp < 0.0f) {
+         bool positive = clamp > 0.0f;
+         float rest = clamp - offset;
+         if (positive ? rest > 0.0f : rest < 0.0f) {
+            clamp = rest;
+         } else {
+            /* The constant part is past the clamp by itself. A slope that
+             * leads back is added unclamped, which goes too far by what the
+             * constant part exceeds the clamp at most: Metal has no clamp of
+             * the other sign. */
+            if (!(positive ? slope < 0.0f : slope > 0.0f)) {
+               offset = clamp;
+               slope = 0.0f;
+            }
+            clamp = 0.0f;
+         }
+      }
+   }
+
+   mtl_set_depth_bias(cs_get_render(cmd), constant, slope, clamp);
+
+   if (gfx->depth_bias_offset != offset) {
+      gfx->depth_bias_offset = offset;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   }
+}
+
 static void
 kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
 {
@@ -1593,8 +1661,17 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       }
    }
 
-   if (IS_DIRTY(RS_CULL_MODE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
-       IS_SHADER_DIRTY(GEOMETRY)) {
+   bool rast_prim_dirty =
+      IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_SHADER_DIRTY(TESS_CTRL) ||
+      IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY);
+
+   /* Before the viewports, which take a part of the bias */
+   if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS) || IS_DIRTY(RS_DEPTH_BIAS_ENABLE) ||
+       IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
+       rast_prim_dirty)
+      kk_flush_depth_bias(cmd);
+
+   if (IS_DIRTY(RS_CULL_MODE) || rast_prim_dirty) {
       /* Only disable rendering if primitive type is culled. */
       gfx->is_cull_front_and_back =
          dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
@@ -1672,15 +1749,6 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       mtl_set_front_face_winding(enc, front_face_ccw
                                          ? MTL_WINDING_COUNTER_CLOCKWISE
                                          : MTL_WINDING_CLOCKWISE);
-   }
-
-   if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS) || IS_DIRTY(RS_DEPTH_BIAS_ENABLE)) {
-      if (dyn->rs.depth_bias.enable)
-         mtl_set_depth_bias(enc, dyn->rs.depth_bias.constant_factor,
-                            dyn->rs.depth_bias.slope_factor,
-                            dyn->rs.depth_bias.clamp);
-      else
-         mtl_set_depth_bias(enc, 0.0f, 0.0f, 0.0f);
    }
 
    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
