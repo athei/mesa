@@ -735,6 +735,12 @@ msl_type_for_def(struct hash_table *types, nir_def *def)
 }
 
 const char *
+msl_component_type_for_def(struct hash_table *types, nir_def *def)
+{
+   return ti_type_to_msl_type(get_type(types, def), def->bit_size, 1);
+}
+
+const char *
 msl_type_for_src(struct hash_table *types, nir_src *src)
 {
    ti_type type = get_type(types, src);

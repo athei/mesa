@@ -79,6 +79,9 @@ bool msl_lower_textures(nir_shader *s, bool lower_lod_bias);
 
 bool msl_lower_robustness2_images(nir_shader *s);
 
+/* Makes coherent 32-bit loads and stores of global memory atomic. */
+bool msl_nir_lower_coherent_access(nir_shader *nir);
+
 bool msl_lower_static_sample_mask(nir_shader *nir, uint32_t sample_mask);
 bool msl_disable_triangle_merge(nir_shader *nir);
 bool msl_ensure_depth_write(nir_shader *nir);

@@ -187,6 +187,67 @@ msl_lower_robustness2_images(nir_shader *nir)
    return progress;
 }
 
+static bool
+lower_coherent_access(nir_builder *b, nir_intrinsic_instr *intrin,
+                      UNUSED void *data)
+{
+   const bool store = intrin->intrinsic == nir_intrinsic_store_global;
+   const bool bounded = intrin->intrinsic == nir_intrinsic_load_global_bounded;
+   if (!store && !bounded && intrin->intrinsic != nir_intrinsic_load_global)
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(intrin);
+   nir_def *value = store ? intrin->src[0].ssa : &intrin->def;
+   if (!(access & ACCESS_COHERENT) || (access & ACCESS_ATOMIC) ||
+       value->bit_size != 32 || nir_intrinsic_align(intrin) < 4)
+      return false;
+
+   /* nir_to_msl prints a bounded vector load as one check of the whole access
+    * and an atomic load per component. */
+   if (bounded) {
+      nir_intrinsic_set_access(intrin, access | ACCESS_ATOMIC);
+      return true;
+   }
+
+   b->cursor = nir_before_instr(&intrin->instr);
+
+   const unsigned align_mul = nir_intrinsic_align_mul(intrin);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < value->num_components; i++) {
+      const unsigned align_offset =
+         (nir_intrinsic_align_offset(intrin) + i * 4) % align_mul;
+
+      if (store) {
+         if (nir_intrinsic_write_mask(intrin) & BITFIELD_BIT(i))
+            nir_build_store_global(
+               b, nir_channel(b, value, i),
+               nir_iadd_imm(b, intrin->src[1].ssa, i * 4),
+               .align_mul = align_mul, .align_offset = align_offset,
+               .access = access | ACCESS_ATOMIC);
+      } else {
+         comps[i] = nir_build_load_global(
+            b, 1, 32, nir_iadd_imm(b, intrin->src[0].ssa, i * 4),
+            .align_mul = align_mul, .align_offset = align_offset,
+            .access = access | ACCESS_ATOMIC);
+      }
+   }
+
+   if (store)
+      nir_instr_remove(&intrin->instr);
+   else
+      nir_def_replace(&intrin->def,
+                      nir_vec(b, comps, intrin->def.num_components));
+   return true;
+}
+
+/* KK_WORKAROUND_23 */
+bool
+msl_nir_lower_coherent_access(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, lower_coherent_access,
+                                     nir_metadata_control_flow, NULL);
+}
+
 bool
 msl_lower_textures(nir_shader *nir, bool lower_lod_bias)
 {
