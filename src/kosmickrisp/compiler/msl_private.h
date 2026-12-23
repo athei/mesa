@@ -63,6 +63,9 @@ struct hash_table *msl_infer_types(nir_shader *shader);
 
 const char *msl_type_for_def(struct hash_table *types, nir_def *def);
 
+/* The type of one component of the def */
+const char *msl_component_type_for_def(struct hash_table *types, nir_def *def);
+
 const char *msl_uint_type(uint8_t bit_size, uint8_t num_components);
 
 const char *msl_type_for_src(struct hash_table *types, nir_src *src);

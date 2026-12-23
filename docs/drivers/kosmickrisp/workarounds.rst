@@ -49,6 +49,28 @@ info on what was updated.
 Workarounds
 ===========
 
+KK_WORKAROUND_23
+----------------
+| macOS version: 27.3
+| Metal ticket: Unreported
+| Metal ticket status:
+| CTS test failure:
+| Comments:
+
+A load through a ``coherent device`` pointer may return a value from before
+another threadgroup's store for the rest of the dispatch, also after a barrier
+or a fence with device scope. Seen on M5 with threadgroups that take work from
+a queue in a coherent buffer and wait for each other to fill it: some never saw
+work that was there. Such a wait can run into Metal's time limit.
+
+With relaxed atomic loads and stores the same threadgroups saw the stores. Split
+coherent loads and stores of 32-bit values into their components and make them
+atomic. Other sizes and textures are left alone. This does not help threadgroups
+that the GPU does not run while the others wait for them.
+
+| Log:
+| 2026-12-22: Workaround implemented
+
 KK_WORKAROUND_22
 ----------------
 | macOS version: 27.3 (26C62)

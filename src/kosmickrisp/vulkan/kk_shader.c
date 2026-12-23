@@ -1869,6 +1869,10 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    NIR_PASS(_, nir, kk_nir_lower_atomic64, atomic64_locked,
             stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_FRAGMENT);
 
+   /* KK_WORKAROUND_23 */
+   if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(23)))
+      NIR_PASS(_, nir, msl_nir_lower_coherent_access);
+
    if (nir->info.float_controls_execution_mode &
        FLOAT_CONTROLS_DENORM_PRESERVE_FP32) {
       NIR_PASS(_, nir, nir_opt_algebraic);
