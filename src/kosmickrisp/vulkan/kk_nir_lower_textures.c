@@ -94,9 +94,17 @@ lower_cube_load_handle_to_2d_array(nir_def *handle)
 }
 
 static void
-lower_cube_image_intrin(nir_builder *b, nir_intrinsic_instr *intrin)
+lower_cube_image_type(nir_intrinsic_instr *intrin)
 {
    assert(nir_intrinsic_image_dim(intrin) == GLSL_SAMPLER_DIM_CUBE);
+   nir_intrinsic_set_image_dim(intrin, GLSL_SAMPLER_DIM_2D);
+   nir_intrinsic_set_image_array(intrin, true);
+   lower_cube_load_handle_to_2d_array(intrin->src[0].ssa);
+}
+
+static void
+lower_cube_image_intrin(nir_builder *b, nir_intrinsic_instr *intrin)
+{
    nir_def *coord = intrin->src[1].ssa;
    if (nir_intrinsic_image_array(intrin)) {
       assert(coord->num_components >= 4);
@@ -107,10 +115,7 @@ lower_cube_image_intrin(nir_builder *b, nir_intrinsic_instr *intrin)
                        layer_index, nir_imm_intN_t(b, 0, coord->bit_size));
    }
    nir_src_rewrite(&intrin->src[1], nir_pad_vector(b, coord, 4));
-   nir_intrinsic_set_image_dim(intrin, GLSL_SAMPLER_DIM_2D);
-   nir_intrinsic_set_image_array(intrin, true);
-
-   lower_cube_load_handle_to_2d_array(intrin->src[0].ssa);
+   lower_cube_image_type(intrin);
 }
 
 static bool
@@ -169,6 +174,12 @@ lower_image_load_store(nir_builder *b, nir_intrinsic_instr *intrin)
       progress |= fix_image_store_components(b, intrin);
       return progress;
    }
+   case nir_intrinsic_bindless_image_fence_kk:
+      /* From fence_after_loop(), with a handle of its own. */
+      if (nir_intrinsic_image_dim(intrin) != GLSL_SAMPLER_DIM_CUBE)
+         return false;
+      lower_cube_image_type(intrin);
+      return true;
    case nir_intrinsic_bindless_image_size:
    case nir_intrinsic_bindless_image_samples:
       nir_def_rewrite_uses(
@@ -266,8 +277,7 @@ chase_offset(nir_scalar s, uint32_t *offset)
 }
 
 /* Whether the values are a constant apart. In a loop what they have in common
- * may change from one turn to the next, but a store in a loop can follow itself
- * and is fenced for that. */
+ * may change from one turn to the next. */
 static bool
 always_differ(nir_def *a, nir_def *b, unsigned comp)
 {
@@ -281,15 +291,18 @@ always_differ(nir_def *a, nir_def *b, unsigned comp)
 /* Whether the stores are to one texel of one image, as far as the shader says.
  * Two descriptors are taken for two images: the order of stores to one image
  * through both is not kept. Descriptors differ if their variables do, unless
- * both are Aliased, or if their indices into one variable do. */
+ * both are Aliased, or if their indices into one variable do. With any_turn a is
+ * in a loop that b comes after, and all its turns count, not only the last. */
 static bool
-may_be_same_texel(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
+may_be_same_texel(nir_intrinsic_instr *a, nir_intrinsic_instr *b, bool any_turn)
 {
    nir_variable *var_a = nir_intrinsic_get_var(a, 0);
    nir_variable *var_b = nir_intrinsic_get_var(b, 0);
    if (var_a != var_b &&
        ((var_a->data.access | var_b->data.access) & ACCESS_RESTRICT))
       return false;
+   if (any_turn)
+      return true;
 
    nir_deref_instr *deref_a = nir_src_as_deref(a->src[0]);
    nir_deref_instr *deref_b = nir_src_as_deref(b->src[0]);
@@ -320,6 +333,56 @@ collect_image_stores(nir_function_impl *impl, struct util_dynarray *stores)
    }
 }
 
+static nir_loop *
+outermost_loop(const nir_instr *instr)
+{
+   nir_loop *loop = NULL;
+   for (nir_cf_node *node = instr->block->cf_node.parent; node;
+        node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         loop = nir_cf_node_as_loop(node);
+   }
+   return loop;
+}
+
+/* Fences the image of a store in the loop where the outermost loop ends. Only
+ * if the store ran: else the descriptor may not be there. The index of an array
+ * element comes out of the loop with the store, wherever the loop gets it. If
+ * it changes in the loop, only the element stored to last is fenced. */
+static void
+fence_after_loop(nir_intrinsic_instr *store)
+{
+   nir_loop *loop = outermost_loop(&store->instr);
+   nir_function_impl *impl = nir_cf_node_get_function(&loop->cf_node);
+   nir_deref_instr *deref = nir_src_as_deref(store->src[0]);
+   nir_variable *stored =
+      nir_local_variable_create(impl, glsl_bool_type(), "stored");
+   nir_variable *index = NULL;
+
+   nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
+   nir_store_var(&b, stored, nir_imm_false(&b), 1);
+   b.cursor = nir_after_instr(&store->instr);
+   nir_store_var(&b, stored, nir_imm_true(&b), 1);
+   if (deref->deref_type == nir_deref_type_array) {
+      nir_def *element = deref->arr.index.ssa;
+      index = nir_local_variable_create(
+         impl, glsl_uintN_t_type(element->bit_size), "stored_index");
+      nir_store_var(&b, index, element, 1);
+   }
+
+   b.cursor = nir_after_cf_node_and_phis(&loop->cf_node);
+   nir_push_if(&b, nir_load_var(&b, stored));
+   nir_deref_instr *image =
+      nir_build_deref_var(&b, nir_intrinsic_get_var(store, 0));
+   if (index)
+      image = nir_build_deref_array(&b, image, nir_load_var(&b, index));
+   nir_image_deref_fence_kk(&b, &image->def,
+                            .image_dim = nir_intrinsic_image_dim(store),
+                            .image_array = nir_intrinsic_image_array(store),
+                            .src_type = nir_intrinsic_src_type(store));
+   nir_pop_if(&b, NULL);
+}
+
 /* Metal can keep the first of two stores an invocation makes to a texel unless
  * a texture fence is between them. Vulkan orders them by program order. Only a
  * read_write texture can be fenced, so an image whose store another one can
@@ -328,11 +391,17 @@ collect_image_stores(nir_function_impl *impl, struct util_dynarray *stores)
  * keep the last store without a fence. Run after nir_opt_access and before
  * descriptors are lowered, while stores name their variable, and after push
  * constants are lowered: each store loads the base of its descriptor's index
- * on its own, often from one, and nir_opt_cse() merges only lowered loads. */
+ * on its own, often from one, and nir_opt_cse() merges only lowered loads.
+ *
+ * Without fence_in_loops a turn of a loop has no fence for a write-only image:
+ * a store in a loop is fenced once, where the outermost loop ends, and its
+ * order with the stores of that loop is not kept. An image the shader reads
+ * still has one after every store. */
 bool
-kk_nir_order_image_stores(nir_shader *nir)
+kk_nir_order_image_stores(nir_shader *nir, bool fence_in_loops)
 {
    struct util_dynarray stores = UTIL_DYNARRAY_INIT;
+   struct util_dynarray in_loops = UTIL_DYNARRAY_INIT;
    collect_image_stores(nir_shader_get_entrypoint(nir), &stores);
    bool progress = false;
    if (util_dynarray_num_elements(&stores, nir_intrinsic_instr *) > 1)
@@ -344,20 +413,36 @@ kk_nir_order_image_stores(nir_shader *nir)
    nir_metadata_require(impl,
                         nir_metadata_block_index | nir_metadata_instr_index);
    util_dynarray_foreach(&stores, nir_intrinsic_instr *, first) {
+      nir_loop *loop = fence_in_loops ? NULL : outermost_loop(&(*first)->instr);
+      if (loop && !(nir_intrinsic_access(*first) & ACCESS_NON_READABLE))
+         continue;
       util_dynarray_foreach(&stores, nir_intrinsic_instr *, next) {
-         if (can_follow(&(*first)->instr, &(*next)->instr) &&
-             may_be_same_texel(*first, *next)) {
-            nir_intrinsic_get_var(*first, 0)->data.access &=
-               ~ACCESS_NON_READABLE;
+         if ((loop && outermost_loop(&(*next)->instr) == loop) ||
+             !can_follow(&(*first)->instr, &(*next)->instr) ||
+             !may_be_same_texel(*first, *next, loop != NULL))
+            continue;
+         nir_intrinsic_get_var(*first, 0)->data.access &= ~ACCESS_NON_READABLE;
+         if (loop)
+            util_dynarray_append(&in_loops, *first);
+         else
             nir_intrinsic_set_access(
                *first, nir_intrinsic_access(*first) & ~ACCESS_NON_READABLE);
-            progress = true;
-            break;
-         }
+         progress = true;
+         break;
       }
    }
    util_dynarray_fini(&stores);
-   return nir_progress(progress, impl, nir_metadata_control_flow);
+   nir_progress(progress, impl, nir_metadata_control_flow);
+
+   /* Changes the blocks the loops above go by. */
+   util_dynarray_foreach(&in_loops, nir_intrinsic_instr *, store)
+      fence_after_loop(*store);
+   if (util_dynarray_num_elements(&in_loops, nir_intrinsic_instr *)) {
+      nir_progress(true, impl, nir_metadata_none);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
+   util_dynarray_fini(&in_loops);
+   return progress;
 }
 
 static bool

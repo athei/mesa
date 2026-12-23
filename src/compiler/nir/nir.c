@@ -2909,6 +2909,7 @@ nir_rewrite_image_intrinsic(nir_intrinsic_instr *intrin, nir_def *src,
       CASE(store_raw_intel)
       CASE(fragment_mask_load_amd)
       CASE(store_block_agx)
+      CASE(fence_kk)
 #undef CASE
    default:
       UNREACHABLE("Unhanded image intrinsic");

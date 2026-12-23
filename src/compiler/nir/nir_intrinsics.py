@@ -3461,7 +3461,7 @@ intrinsic("load_sampler_handle_kk", [1], 1, [],
           flags=[CAN_ELIMINATE, CAN_REORDER],
           bit_sizes=[16])
 # Texture fence to ensure writes.
-image("fence_kk")
+image("fence_kk", extra_indices=[SRC_TYPE])
 # Store clip distance to vertex output.
 store("clip_distance_kk", [], [BASE])
 # System value indicating whether to emulate depth clamp.
