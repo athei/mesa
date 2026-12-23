@@ -1260,6 +1260,15 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    /* Lower push constants before lower_descriptors */
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
+   /* Only for Metal kernels and fragment functions. Metal aborts a vertex
+    * function that runs for more than about 20 ms, and the fences make a loop
+    * of stores two to three times slower. The order is not enforced in vertex
+    * functions, which lose stores as well. */
+   const bool vertex_function = (nir->info.stage == MESA_SHADER_VERTEX ||
+                                 nir->info.stage == MESA_SHADER_TESS_EVAL) &&
+                                !emulated_stage;
+   if (!vertex_function)
+      NIR_PASS(_, nir, kk_nir_order_image_stores);
 
    NIR_PASS(_, nir, nir_lower_memory_model);
 
@@ -1310,9 +1319,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    NIR_PASS(_, nir, nir_opt_constant_folding);
 
    /* These passes operate on lowered IO. */
-   if ((nir->info.stage == MESA_SHADER_VERTEX ||
-        nir->info.stage == MESA_SHADER_TESS_EVAL) &&
-       !emulated_stage) {
+   if (vertex_function) {
       bool is_point =
          nir->info.stage == MESA_SHADER_TESS_EVAL
             ? nir->info.tess.point_mode

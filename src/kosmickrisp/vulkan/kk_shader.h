@@ -238,6 +238,8 @@ mtl_depth_stencil_state *kk_shader_get_ds_state(struct kk_device *dev,
                                                 bool has_stencil);
 bool kk_nir_lower_null_images(nir_shader *nir);
 
+bool kk_nir_order_image_stores(nir_shader *nir);
+
 bool kk_nir_lower_textures(nir_shader *nir);
 
 bool kk_nir_lower_vs_multiview(nir_shader *nir, uint32_t view_mask);
