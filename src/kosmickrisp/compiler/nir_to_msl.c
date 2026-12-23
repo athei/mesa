@@ -2057,6 +2057,18 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       src_to_msl(ctx, &instr->src[0]);
       P(ctx, ", 3);\n");
       break;
+   case nir_intrinsic_exclusive_scan:
+   case nir_intrinsic_inclusive_scan:
+      /* msl_nir_lower_subgroups lowers the others */
+      assert(nir_intrinsic_reduction_op(instr) == nir_op_iadd ||
+             nir_intrinsic_reduction_op(instr) == nir_op_imul);
+      P(ctx, "simd_prefix_%s_%s(",
+        instr->intrinsic == nir_intrinsic_exclusive_scan ? "exclusive"
+                                                         : "inclusive",
+        nir_intrinsic_reduction_op(instr) == nir_op_iadd ? "sum" : "product");
+      src_to_msl(ctx, &instr->src[0]);
+      P(ctx, ");\n");
+      break;
    case nir_intrinsic_reduce:
       /* Metal's simd_* reductions always cover the whole simdgroup */
       assert(nir_intrinsic_cluster_size(instr) == 0 ||
