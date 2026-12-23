@@ -219,6 +219,38 @@ enum kk_feature_key {
    KK_FEAT_NON_SEAMLESS_CUBE = BITFIELD_BIT(6),
 };
 
+/* Whether a draw may have a forced UNORM depth bias with depth clip off, whose
+ * constant part the vertex stage has to add */
+static bool
+kk_vs_needs_depth_bias(const struct vk_graphics_pipeline_state *state,
+                       const struct vk_features *feats)
+{
+   if (!feats->leastRepresentableValueForceUnormRepresentation ||
+       (state->rp && state->rp->depth_attachment_format == VK_FORMAT_D16_UNORM))
+      return false;
+
+   const struct vk_rasterization_state *rs = state->rs;
+   const BITSET_WORD *dynamic = state->dynamic;
+   bool dyn_bias = BITSET_TEST(dynamic, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
+   if (!rs)
+      return dyn_bias;
+
+   bool dyn_clip =
+      BITSET_TEST(dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) ||
+      (rs->depth_clip_enable == VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP &&
+       BITSET_TEST(dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE));
+   if (!dyn_clip && vk_rasterization_state_depth_clip_enable(rs))
+      return false;
+
+   if (!BITSET_TEST(dynamic, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) &&
+       !rs->depth_bias.enable)
+      return false;
+
+   return dyn_bias ||
+          rs->depth_bias.representation ==
+             VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+}
+
 static enum kk_feature_key
 kk_make_feature_key(const struct vk_features *feats,
                     const struct kk_physical_device *pdev)
@@ -272,6 +304,13 @@ kk_hash_graphics_state(struct vk_physical_device *device,
    enum kk_feature_key feature_key =
       kk_make_feature_key(enabled_features, pdev);
    _mesa_blake3_update(&blake3_ctx, &feature_key, sizeof(feature_key));
+
+   if (stages & (VK_SHADER_STAGE_VERTEX_BIT |
+                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+                 VK_SHADER_STAGE_GEOMETRY_BIT)) {
+      bool depth_bias = kk_vs_needs_depth_bias(state, enabled_features);
+      _mesa_blake3_update(&blake3_ctx, &depth_bias, sizeof(depth_bias));
+   }
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
 }
@@ -457,8 +496,8 @@ kk_lower_vs_vbo(nir_shader *nir, const struct vk_graphics_pipeline_state *state,
 
 /* Lowering for the stage which ends up as the vertex stage on hardware */
 static void
-kk_lower_hw_vs(nir_shader *nir, const struct vk_graphics_pipeline_state *state,
-               bool is_point)
+kk_lower_hw_vs(struct kk_device *dev, nir_shader *nir,
+               const struct vk_graphics_pipeline_state *state, bool is_point)
 {
    if (is_point)
       NIR_PASS(_, nir, msl_ensure_vertex_point_size_output);
@@ -468,6 +507,9 @@ kk_lower_hw_vs(nir_shader *nir, const struct vk_graphics_pipeline_state *state,
 
    NIR_PASS(_, nir, msl_ensure_vertex_position_output);
    NIR_PASS(_, nir, nir_lower_clip_halfz_dynamic);
+
+   if (!is_point && kk_vs_needs_depth_bias(state, &dev->vk.enabled_features))
+      NIR_PASS(_, nir, msl_nir_lower_vs_depth_bias);
 
    /* In any situation where both clip and clamp can be disabled, we need to
     * add viewport Z transform emulation to the shader */
@@ -1324,7 +1366,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
          nir->info.stage == MESA_SHADER_TESS_EVAL
             ? nir->info.tess.point_mode
             : state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-      kk_lower_hw_vs(nir, state, is_point);
+      kk_lower_hw_vs(dev, nir, state, is_point);
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       kk_lower_fs(dev, nir, state);
    }
@@ -2139,7 +2181,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
        * localize them so msl_optimize_nir turns them into SSA */
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
-      kk_lower_hw_vs(nir, state, shader->info.gs.mode == MESA_PRIM_POINTS);
+      kk_lower_hw_vs(dev, nir, state,
+                     shader->info.gs.mode == MESA_PRIM_POINTS);
       msl_nir_lower_clip_cull_distance(nir, 0);
       /* Descriptors were lowered with the GS, this lowers the system values
        * the hardware vertex lowering added */

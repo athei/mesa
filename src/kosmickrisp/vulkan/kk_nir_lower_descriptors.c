@@ -500,6 +500,16 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
       return true;
    }
 
+   case nir_intrinsic_load_depth_bias_offset_kk: {
+      unsigned offset = kk_root_descriptor_offset(depth_bias_offset);
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def *vp = valid_viewport_index(b, intrin->src[0].ssa);
+      nir_def *vp_offset = nir_imul_imm(b, vp, sizeof(float));
+      nir_def *root_offset = nir_iadd_imm(b, vp_offset, offset);
+      nir_def_rewrite_uses(&intrin->def, load_root(b, 1, 32, root_offset, 4));
+      return true;
+   }
+
    case nir_intrinsic_load_viewport_z_range_kk: {
       unsigned offset = kk_root_descriptor_offset(draw.viewport_z_range);
       assert((offset & 3) == 0 && "aligned");

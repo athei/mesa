@@ -917,6 +917,40 @@ collect_viewport_z_transform_data(nir_shader *s,
    }
 }
 
+/* Adds the constant part of the depth bias to the position, for draws where the
+ * hardware viewport Z range cannot take it. The offset is 0 in other draws.
+ *
+ * Expects I/O to be sunk to the last block, and comes before the emulated
+ * viewport Z transform, which scales the offset with the depth.
+ */
+bool
+msl_nir_lower_vs_depth_bias(nir_shader *s)
+{
+   nir_intrinsic_instr *pos_store = NULL;
+   nir_intrinsic_instr *viewport_idx_store = NULL;
+   collect_viewport_z_transform_data(s, &pos_store, &viewport_idx_store);
+   assert(pos_store && "missing vs pos store");
+
+   nir_builder b_ =
+      nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+   nir_builder *b = &b_;
+
+   nir_def *viewport_idx = viewport_idx_store ? viewport_idx_store->src[0].ssa
+                                              : nir_imm_int(b, 0u);
+   nir_def *offset = nir_load_depth_bias_offset_kk(b, 1, 32, viewport_idx);
+
+   nir_def *pos = pos_store->src[0].ssa;
+   nir_def *z = nir_fadd(b, nir_channel(b, pos, 2),
+                         nir_fmul(b, nir_channel(b, pos, 3), offset));
+
+   nir_store_output(b, nir_vector_insert_imm(b, pos, z, 2), nir_imm_int(b, 0),
+                    .io_semantics.location = VARYING_SLOT_POS,
+                    .src_type = nir_type_float32);
+   nir_instr_remove(&pos_store->instr);
+
+   return nir_progress(true, b->impl, nir_metadata_control_flow);
+}
+
 /* Inserts manual viewport Z transform into the vertex stage to aid in
  * supporting disabling both depth clamp and depth clip simultaneously,
  * by configuring the hardware viewport Z range to [0, 1].
