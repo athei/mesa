@@ -1910,6 +1910,16 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
    case nir_intrinsic_bindless_image_store:
       P_INDENT(ctx);
       src_to_msl(ctx, &instr->src[0]);
+      if (nir_intrinsic_access(instr) & ACCESS_ATOMIC) {
+         /* kk_nir_lower_atomic64 has replaced the 64-bit ones. */
+         assert(instr->src[3].ssa->bit_size == 32);
+         P(ctx, ".atomic_store(");
+         src_to_msl(ctx, &instr->src[3]);
+         P(ctx, ", ");
+         image_coord_swizzle(ctx, instr);
+         P(ctx, ");\n");
+         break;
+      }
       P(ctx, ".write(");
       if (instr->src[3].ssa->bit_size == 64) {
          P(ctx, "ulong4(");
