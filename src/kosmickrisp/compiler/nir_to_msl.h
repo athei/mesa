@@ -102,6 +102,7 @@ bool msl_nir_lower_multisample_alpha(nir_shader *s, bool alpha_to_coverage,
                                      bool alpha_to_one);
 
 bool msl_gather_uses_per_draw_data(nir_shader *nir);
+bool msl_gather_uses_image_atomics(nir_shader *nir);
 
 static const nir_shader_compiler_options kk_nir_options = {
    .has_fsub = true,
