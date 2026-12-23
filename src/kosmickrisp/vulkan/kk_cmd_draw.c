@@ -869,9 +869,9 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
       viewports[i].width = vp->width;
       viewports[i].height = -vp->height;
 
-      if (dyn->rs.depth_clamp_enable ||
-          vk_rasterization_state_depth_clip_enable(&dyn->rs)) {
-         double offset = cmd->state.gfx.depth_bias_offset;
+      bool clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+      if (dyn->rs.depth_clamp_enable || clip) {
+         double offset = clip ? cmd->state.gfx.depth_bias_offset : 0.0;
          viewports[i].znear = vp->minDepth + offset;
          viewports[i].zfar = vp->maxDepth + offset;
       } else {
@@ -1577,8 +1577,9 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
  * the viewport transform, so it does not see the moved range, and shaders write
  * depth without it.
  *
- * With depth clip off, Metal would clamp to the moved range: the bias keeps
- * the unit of the format.
+ * With depth clip off, Metal clamps to the depth range of the viewport, which
+ * then has to stay. The vertex stage adds the offset to the position instead
+ * (msl_nir_lower_vs_depth_bias).
  */
 static void
 kk_flush_depth_bias(struct kk_cmd_buffer *cmd)
@@ -1599,7 +1600,6 @@ kk_flush_depth_bias(struct kk_cmd_buffer *cmd)
           VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT &&
        (format == VK_FORMAT_D32_SFLOAT ||
         format == VK_FORMAT_D32_SFLOAT_S8_UINT) &&
-       vk_rasterization_state_depth_clip_enable(&dyn->rs) &&
        u_reduced_prim(kk_rast_prim(cmd)) == MESA_PRIM_TRIANGLES) {
       /* The smallest D24 value above 0, as D3D has it. Vulkan allows any unit
        * up to 2^-23 without depthBiasExact. */
@@ -1789,10 +1789,20 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
                desc->root.draw.viewport_z_range[i * 2 + 1] =
                   MAX2(vp->minDepth, vp->maxDepth);
             } else {
-               desc->root.draw.viewport_z_range[i * 2] = vp->minDepth;
-               desc->root.draw.viewport_z_range[i * 2 + 1] = vp->maxDepth;
+               /* An empty range drops z, and the depth bias with it */
+               float bias = vp->minDepth == vp->maxDepth ? gfx->depth_bias_offset
+                                                         : 0.0f;
+               desc->root.draw.viewport_z_range[i * 2] = vp->minDepth + bias;
+               desc->root.draw.viewport_z_range[i * 2 + 1] =
+                  vp->maxDepth + bias;
             }
          }
+      }
+      for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
+         const VkViewport *vp = &dyn->vp.viewports[i];
+         float range = vp->maxDepth - vp->minDepth;
+         desc->root.depth_bias_offset[i] =
+            clip || range == 0.0f ? 0.0f : gfx->depth_bias_offset / range;
       }
       desc->root_dirty = true;
    }

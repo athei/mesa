@@ -3470,3 +3470,5 @@ system_value("is_depth_clamp_emulated_kk", 1, bit_sizes=[1])
 system_value("is_viewport_z_transform_emulated_kk", 1, bit_sizes=[1])
 # Loads the viewport Z range for a given viewport index.
 load("viewport_z_range_kk", [1], [], [CAN_ELIMINATE, CAN_REORDER])
+# Loads the depth bias to add to z / w for a given viewport index.
+load("depth_bias_offset_kk", [1], [], [CAN_ELIMINATE, CAN_REORDER])

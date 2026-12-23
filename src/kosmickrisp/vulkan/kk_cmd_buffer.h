@@ -80,6 +80,9 @@ struct kk_root_descriptor_table {
    uint64_t sparse_residency;
    uint64_t atomic64;
    uint32_t zero;
+
+   /* What the vertex stage of a draw adds to z / w, see kk_flush_depth_bias */
+   float depth_bias_offset[KK_MAX_VIEWPORTS];
 };
 
 struct kk_descriptor_state {
