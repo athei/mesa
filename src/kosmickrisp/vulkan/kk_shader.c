@@ -1357,6 +1357,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    /* Lower push constants before lower_descriptors */
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
+   NIR_PASS(_, nir, kk_nir_order_stores_after_atomics);
    /* Metal aborts a vertex function that runs for more than about 20 ms, and
     * a fence in each turn makes a loop of stores two to three times slower. */
    const bool vertex_function = (nir->info.stage == MESA_SHADER_VERTEX ||
