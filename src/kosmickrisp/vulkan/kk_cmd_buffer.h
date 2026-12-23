@@ -191,6 +191,10 @@ struct kk_graphics_state {
    bool is_cull_front_and_back;
    bool need_to_start_render_pass;
 
+   /* The part of the depth bias that Metal does not add, see
+    * kk_flush_depth_bias */
+   float depth_bias_offset;
+
    enum kk_dirty dirty;
    uint32_t pipeline_sample_count;
 

@@ -178,6 +178,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_custom_border_color = true,
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
+      .EXT_depth_bias_control = true,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_generated_commands = true,
@@ -477,6 +478,12 @@ kk_get_device_features(
 
       /* VK_EXT_custom_resolve */
       .customResolve = true,
+
+      /* VK_EXT_depth_bias_control */
+      .depthBiasControl = true,
+      .leastRepresentableValueForceUnormRepresentation = true,
+      .floatRepresentation = false,
+      .depthBiasExact = false,
 
       /* VK_EXT_depth_clip_control */
       .depthClipControl = true,
