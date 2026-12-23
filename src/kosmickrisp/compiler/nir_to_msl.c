@@ -1710,6 +1710,13 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       } else if (execution_scope == SCOPE_WORKGROUP) {
          P_IND(ctx, "threadgroup_barrier(");
          memory_modes_to_msl(ctx, memory_modes);
+         /* At its default scope, the threadgroup, the barrier does not order
+          * an atomic on a texture and a later write to the same texel. Without
+          * such atomics it is enough, and device scope costs time. */
+         if (ctx->uses_image_atomics &&
+             (memory_modes &
+              (nir_var_mem_global | nir_var_mem_ssbo | nir_var_image)))
+            P(ctx, ", thread_scope_device");
       } else if (execution_scope == SCOPE_NONE) {
          /* Empty barrier */
          if (memory_modes == 0u)
@@ -2824,6 +2831,7 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
    nir_function_impl *impl = nir_shader_get_entrypoint(ctx->shader);
    ctx->types = msl_infer_types(ctx->shader);
    ctx->uses_per_draw_data = msl_gather_uses_per_draw_data(ctx->shader);
+   ctx->uses_image_atomics = msl_gather_uses_image_atomics(ctx->shader);
 
    /* TODO_KOSMICKRISP
     * Reindex blocks and ssa. This allows us to optimize things we don't at the
