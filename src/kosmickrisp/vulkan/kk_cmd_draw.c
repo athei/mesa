@@ -818,6 +818,38 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
    }
 }
 
+/* Metal's driver stores the scissors that the draws of a render encoder with
+ * more than one viewport have set, and calls abort() in the draw that fills
+ * the store: at 65536 entries on an M5 Max. A set takes as many entries as the
+ * encoder has viewports, also a set of a single scissor. A barrier inside the
+ * encoder takes none. The store of the viewports is larger, and they are set
+ * together with the scissors.
+ *
+ * Keeps room free for the state of a draw, which sets the scissors twice at
+ * most, and for a third set, as some passes take an entry more than their sets
+ * account for. */
+#define KK_MAX_ENCODER_SCISSORS (65535u - 3u * KK_MAX_VIEWPORTS)
+
+static void
+kk_set_scissor_rects(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
+                     struct mtl_scissor_rect *rects, uint32_t count)
+{
+   cmd->metal.render_viewports = MAX2(cmd->metal.render_viewports, count);
+   cmd->metal.render_scissors += cmd->metal.render_viewports;
+   mtl_set_scissor_rects(enc, rects, count);
+}
+
+/* Whether the state of the next draw may not fit into the render encoder */
+static bool
+kk_encoder_scissors_full(const struct kk_cmd_buffer *cmd)
+{
+   uint32_t viewports = MAX2(cmd->metal.render_viewports,
+                             cmd->vk.dynamic_graphics_state.vp.viewport_count);
+
+   return cmd->metal.render_scissors > KK_MAX_ENCODER_SCISSORS &&
+          viewports > 1u;
+}
+
 static void
 kk_flush_vp_state(struct kk_cmd_buffer *cmd)
 {
@@ -853,7 +885,7 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
    }
 
    mtl_render_encoder *encoder = cs_get_render(cmd);
-   mtl_set_scissor_rects(encoder, rects, count);
+   kk_set_scissor_rects(cmd, encoder, rects, count);
 
    count = MAX2(dyn->vp.viewport_count, 1);
 
@@ -970,10 +1002,10 @@ kk_rast_prim(struct kk_cmd_buffer *cmd)
 }
 
 static void
-set_empty_scissor(mtl_render_encoder *enc)
+set_empty_scissor(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc)
 {
    struct mtl_scissor_rect rect = {.x = 0u, .y = 0u, .width = 0u, .height = 0u};
-   mtl_set_scissor_rects(enc, &rect, 1);
+   kk_set_scissor_rects(cmd, enc, &rect, 1);
 }
 
 #define IS_DIRTY(bit) BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_##bit)
@@ -1086,11 +1118,19 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
    /* If render pass state changes and the pass is currently active, end the
     * current encoder and prepare to restart it */
    bool active_render = cmd->metal.render != NULL;
-   if (needs_restart && active_render) {
+   bool full = active_render && kk_encoder_scissors_full(cmd);
+   if ((needs_restart || full) && active_render) {
       if (!color_attachment_map_changed) {
-         /* Sample locations changed and color attachment map didn't. */
+         /* The color attachment map didn't change. */
          kk_apply_attachment_store_ops(cmd, true);
       }
+
+      /* A barrier inside the pass can have ordered the draws of the encoder
+       * that starts after the vertex work of this one. */
+      if (full)
+         mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_VERTEX,
+                                  MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
                                MTL_STAGE_FRAGMENT,
@@ -1654,7 +1694,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
 
    if (IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE)) {
       if (dyn->rs.rasterizer_discard_enable) {
-         set_empty_scissor(enc);
+         set_empty_scissor(cmd, enc);
       } else {
          /* Enforce setting the correct scissors */
          BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
@@ -1677,7 +1717,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
          dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
          u_reduced_prim(kk_rast_prim(cmd)) == MESA_PRIM_TRIANGLES;
       if (gfx->is_cull_front_and_back) {
-         set_empty_scissor(enc);
+         set_empty_scissor(cmd, enc);
       } else {
          mtl_set_cull_mode(enc,
                            vk_front_face_to_mtl_cull_mode(dyn->rs.cull_mode));

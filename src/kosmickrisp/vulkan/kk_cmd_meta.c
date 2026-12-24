@@ -304,6 +304,9 @@ kk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    uint32_t view_mask = cmd->state.gfx.render.view_mask;
    uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
    mtl_set_vertex_amplification_count(cs_get_render(cmd), layer_ids, 1u);
+   /* Also for an encoder that starts in the clear, which draws to the layer of
+    * each view itself */
+   cmd->state.gfx.render.view_mask = 0u;
 
    /* Preserve conditional rendering state for clearing attachments */
    struct kk_conditional_rendering_state cond_render = cmd->state.cond_render;
@@ -315,6 +318,7 @@ kk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    vk_meta_clear_attachments(&cmd->vk, &dev->meta, &render_info,
                              attachmentCount, pAttachments, rectCount, pRects);
    kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   cmd->state.gfx.render.view_mask = view_mask;
 
    uint32_t count = 0u;
    u_foreach_bit(id, view_mask)

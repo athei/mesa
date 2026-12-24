@@ -367,6 +367,10 @@ struct kk_cmd_buffer {
        * work before the encoder wrote, so the pre-render command buffer must
        * not reset the heap (kk_draw_flushed). */
       bool render_heap_read;
+      /* The most viewports the render encoder has had, and the entries its
+       * scissors take in Metal's store (kk_set_scissor_rects) */
+      uint32_t render_viewports;
+      uint32_t render_scissors;
       /* Upper bound of the geometry heap bytes the pre-render command buffer
        * of the render encoder allocates */
       uint64_t pre_render_heap_B;
