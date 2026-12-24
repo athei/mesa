@@ -1435,7 +1435,7 @@ TEST_F(Cache, DoNotDeleteNewCache)
    ASSERT_NE(dir_name, nullptr);
 
    char cache_dir_name[256];
-   snprintf(cache_dir_name, sizeof(cache_dir_name), "%s/mesa_shader_cache", dir_name);
+   snprintf(cache_dir_name, sizeof(cache_dir_name), "%s/" CACHE_DIR_NAME, dir_name);
    mkdir(cache_dir_name, 0755);
 
    os_set_option("MESA_SHADER_CACHE_DIR", dir_name, true);
@@ -1466,7 +1466,7 @@ TEST_F(Cache, DoNotDeleteCacheWithNewMarker)
    ASSERT_NE(dir_name, nullptr);
 
    char cache_dir_name[240];
-   snprintf(cache_dir_name, sizeof(cache_dir_name), "%s/mesa_shader_cache", dir_name);
+   snprintf(cache_dir_name, sizeof(cache_dir_name), "%s/" CACHE_DIR_NAME, dir_name);
    mkdir(cache_dir_name, 0755);
 
    char file_name[256];
@@ -1504,7 +1504,7 @@ TEST_F(Cache, DeleteOldCache)
    ASSERT_NE(dir_name, nullptr) << "Creating temporary directory failed";
 
    char cache_dir_name[240];
-   snprintf(cache_dir_name, sizeof(cache_dir_name), "%s/mesa_shader_cache", dir_name);
+   snprintf(cache_dir_name, sizeof(cache_dir_name), "%s/" CACHE_DIR_NAME, dir_name);
    mkdir(cache_dir_name, 0755);
 
    char file_name[256];

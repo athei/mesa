@@ -230,7 +230,7 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
       cache_type = DISK_CACHE_SINGLE_FILE;
    } else if (debug_get_bool_option("MESA_DISK_CACHE_DATABASE", false)) {
       cache_type = DISK_CACHE_DATABASE;
-      /* Since switching the default cache to <mesa_shader_cache_db>, remove the
+      /* Since switching the default cache to <mach9_shader_cache_db>, remove the
        * old cache folder if it hasn't been modified for more than 7 days.
        */
       if (!os_get_option("MESA_SHADER_CACHE_DIR") && !os_get_option("MESA_GLSL_CACHE_DIR") &&
