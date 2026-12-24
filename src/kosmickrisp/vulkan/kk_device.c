@@ -344,6 +344,37 @@ kk_device_finish_sparse_residency(struct kk_device *dev)
    dev->sparse_residency.bo = NULL;
 }
 
+static VkResult
+kk_device_init_sparse_spare(struct kk_device *dev)
+{
+   VkResult result = kk_alloc_bo(dev, &dev->vk.base, KK_SPARSE_PAGE_SIZE,
+                                 KK_SPARSE_PAGE_SIZE, &dev->sparse_spare.bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   dev->sparse_spare.buffer =
+      mtl_new_sparse_buffer(dev->mtl_handle, KK_SPARSE_PAGE_SIZE);
+   if (dev->sparse_spare.buffer == NULL) {
+      kk_destroy_bo(dev, dev->sparse_spare.bo);
+      dev->sparse_spare.bo = NULL;
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   kk_device_add_buffer_to_residency_set(dev, dev->sparse_spare.buffer);
+   return VK_SUCCESS;
+}
+
+static void
+kk_device_finish_sparse_spare(struct kk_device *dev)
+{
+   if (dev->sparse_spare.buffer == NULL)
+      return;
+
+   kk_device_remove_buffer_from_residency_set(dev, dev->sparse_spare.buffer);
+   mtl_release(dev->sparse_spare.buffer);
+   kk_destroy_bo(dev, dev->sparse_spare.bo);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -454,10 +485,18 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       simple_mtx_init(&dev->sparse_residency.lock, mtx_plain);
    }
 
+   /* KK_WORKAROUND_24 */
+   if (dev->vk.enabled_features.sparseBinding &&
+       !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(24))) {
+      result = kk_device_init_sparse_spare(dev);
+      if (result != VK_SUCCESS)
+         goto fail_sparse_residency;
+   }
+
    result = kk_alloc_bo(dev, &dev->vk.base, KK_ATOMIC64_ARENA_SIZE, 8u,
                         &dev->atomic64.bo);
    if (result != VK_SUCCESS)
-      goto fail_sparse_residency;
+      goto fail_sparse_spare;
    memset(dev->atomic64.bo->cpu, 0, KK_ATOMIC64_ARENA_SIZE);
    simple_mtx_init(&dev->atomic64.lock, mtx_plain);
 
@@ -480,6 +519,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
 fail_atomic64:
    simple_mtx_destroy(&dev->atomic64.lock);
    kk_destroy_bo(dev, dev->atomic64.bo);
+fail_sparse_spare:
+   kk_device_finish_sparse_spare(dev);
 fail_sparse_residency:
    kk_device_finish_sparse_residency(dev);
 fail_sampler_heap:
@@ -541,6 +582,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    simple_mtx_destroy(&dev->atomic64.lock);
    kk_destroy_bo(dev, dev->atomic64.bo);
+   kk_device_finish_sparse_spare(dev);
    kk_device_finish_sparse_residency(dev);
 
    if (dev->has_queue) {

@@ -121,6 +121,32 @@ workaround, but nothing guarantees that.
 | Log:
 | 2026-12-24: Workaround implemented
 
+KK_WORKAROUND_24
+----------------
+| macOS version: 27.3.1
+| Metal ticket: Unreported
+| Metal ticket status:
+| CTS test failure:
+| Comments:
+
+When the last mapping updates of a queue unmap tiles of a placement sparse
+buffer, or of a texture with shader write usage, a command buffer after them may
+still read the old memory through these tiles and write to it. A barrier after
+the resource state stage and a shared event only make this rarer. Seen on M5 Max.
+Maps were never late. Color textures without shader write usage are not affected:
+shader reads, render pass clears and copies from a buffer were right with them,
+where the same clears and copies into textures with that usage went to unmapped
+memory.
+
+The unmaps were in time when a map of another page of the same resource, or of a
+page of another sparse buffer, followed them. So after such unmaps map the page
+of a spare sparse buffer. This has to come before the updates of textures without
+shader write usage, since Metal can stall the queue when a buffer is mapped after
+them.
+
+| Log:
+| 2026-12-23: Workaround implemented
+
 KK_WORKAROUND_23
 ----------------
 | macOS version: 27.3
