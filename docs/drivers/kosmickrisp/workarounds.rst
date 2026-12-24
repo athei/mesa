@@ -383,6 +383,26 @@ mode:
       }
    }
 
+So does a loop that waits for a lock and releases it before it leaves. Metal can
+run the release after the loop, when all threads of the SIMD-group have left it,
+and those that wait for the lock never do:
+
+.. code-block:: c
+
+   while (true) {
+      if (atomicCompSwap(lock, 0, 1) == 0) {
+         value++;
+         atomicExchange(lock, 0);
+         break;
+      }
+   }
+
+The loop can also wait with a coherent load or a load of threadgroup memory, as
+for its turn in a ticket lock.
+The condition cannot help a shader whose SPIR-V has the release after the loop
+already, where vkd3d-proton's dxil-spirv moves it. Vertex functions and an
+``OpKill`` after the release keep the plain way out.
+
 Other breaks stay plain unless the shader has the execution mode, since Metal
 cannot analyze a loop with the condition.
 
@@ -394,6 +414,8 @@ bits for helper threads, those would never leave the loop.
 
 | Log:
 | 2026-12-22: Applied without ``MaximallyReconverges`` as well, and to helpers
+| 2026-12-24: Applied to stores in loops that wait with an atomic or a coherent
+  load as well
 
 KK_WORKAROUND_8
 ---------------
