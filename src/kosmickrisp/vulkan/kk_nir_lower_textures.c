@@ -251,42 +251,30 @@ bits_clear(nir_scalar s, uint32_t bits)
           bits_clear(x, bits >> (nir_scalar_as_uint(y) & 31));
 }
 
-/* Splits a 32-bit sum into its constant part and the rest, which has no def if
- * the whole value is constant. Compilers write a sum without a carry as an
- * ior. */
-static nir_scalar
-chase_offset(nir_scalar s, uint32_t *offset)
+/* The innermost loop around the node. */
+static nir_loop *
+loop_around(const nir_cf_node *node)
 {
-   *offset = 0;
-   while (nir_scalar_is_alu(s) && (nir_scalar_alu_op(s) == nir_op_iadd ||
-                                   nir_scalar_alu_op(s) == nir_op_ior)) {
-      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
-      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
-      if (nir_scalar_is_const(x))
-         SWAP(x, y);
-      if (!nir_scalar_is_const(y) ||
-          (nir_scalar_alu_op(s) == nir_op_ior &&
-           !bits_clear(x, nir_scalar_as_uint(y))))
-         return s;
-      *offset += nir_scalar_as_uint(y);
-      s = x;
+   for (node = node->parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(node);
    }
-   if (!nir_scalar_is_const(s))
-      return s;
-   *offset += nir_scalar_as_uint(s);
-   return (nir_scalar){0};
+   return NULL;
 }
 
+/* The outermost loop around a that is not around b. Without b, around a. */
 static nir_loop *
-outermost_loop(const nir_instr *instr)
+outermost_loop(const nir_instr *a, const nir_instr *b)
 {
-   nir_loop *loop = NULL;
-   for (nir_cf_node *node = instr->block->cf_node.parent; node;
-        node = node->parent) {
-      if (node->type == nir_cf_node_loop)
-         loop = nir_cf_node_as_loop(node);
+   nir_loop *outermost = NULL;
+   for (nir_loop *loop = loop_around(&a->block->cf_node); loop;
+        loop = loop_around(&loop->cf_node)) {
+      if (b && b->block->index >= nir_loop_first_block(loop)->index &&
+          b->block->index <= nir_loop_last_block(loop)->index)
+         break;
+      outermost = loop;
    }
-   return loop;
+   return outermost;
 }
 
 struct fixed_state {
@@ -294,6 +282,25 @@ struct fixed_state {
    /* Values left to look at. A value can be reached in many ways. */
    unsigned budget;
 };
+
+/* Whether the value is the same in every invocation and turn: it is made of
+ * constants and push constants. */
+static bool
+src_is_uniform(nir_src *src, void *data)
+{
+   struct fixed_state *state = data;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   if (instr->type == nir_instr_type_load_const)
+      return true;
+   if (!state->budget ||
+       (instr->type != nir_instr_type_alu &&
+        (instr->type != nir_instr_type_intrinsic ||
+         nir_instr_as_intrinsic(instr)->intrinsic !=
+            nir_intrinsic_load_push_constant)))
+      return false;
+   state->budget--;
+   return nir_foreach_src(instr, src_is_uniform, state);
+}
 
 /* Whether the value is the same in every turn of the loop: it is from before
  * the loop, or made of such values, constants and memory that does not
@@ -312,6 +319,10 @@ src_is_fixed(nir_src *src, void *data)
    case nir_instr_type_load_const:
       return true;
    case nir_instr_type_intrinsic:
+      /* The first invocation can be another one in the next turn. */
+      if (nir_instr_as_intrinsic(instr)->intrinsic ==
+          nir_intrinsic_read_first_invocation)
+         return nir_foreach_src(instr, src_is_uniform, state);
       if (!nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr)))
          return false;
       FALLTHROUGH;
@@ -323,31 +334,240 @@ src_is_fixed(nir_src *src, void *data)
    }
 }
 
-/* Whether the values are a constant apart, a in any turn of the loop, if there
- * is one, and b in any later turn or behind the loop. What they have in common
- * has to be the same in all of them. */
+/* Whether the value is the same in every turn of the loop, if there is one. */
 static bool
-always_differ(nir_def *a, nir_def *b, unsigned comp, nir_loop *loop)
+is_fixed(nir_def *def, nir_loop *loop)
 {
-   uint32_t offset_a, offset_b;
-   nir_scalar rest_a = chase_offset(nir_scalar_resolved(a, comp), &offset_a);
-   nir_scalar rest_b = chase_offset(nir_scalar_resolved(b, comp), &offset_b);
-   if (a->bit_size != 32 || b->bit_size != 32 ||
-       !nir_scalar_equal(rest_a, rest_b) || offset_a == offset_b)
-      return false;
-   if (!loop || !rest_a.def)
-      return true;
-
    struct fixed_state state = {loop, 64};
-   nir_src rest = nir_src_for_ssa(rest_a.def);
-   return src_is_fixed(&rest, &state);
+   nir_src src = nir_src_for_ssa(def);
+   return !loop || src_is_fixed(&src, &state);
 }
 
-/* Whether b, which can follow a, may be to the same texel of the same image, as
- * far as the shader says. Two descriptors are taken for two images: the order
- * of stores to one image through both is not kept. Descriptors differ if their
- * variables do, unless both are Aliased, or if their indices into one variable
- * do. */
+/* A sum of 32-bit values with constant factors, and a constant. */
+struct sum {
+   nir_scalar values[8];
+   uint32_t factors[8];
+   unsigned count;
+   uint32_t constant;
+   /* Sums left to split. */
+   unsigned budget;
+   bool too_long;
+};
+
+static void
+add_to_sum(struct sum *sum, nir_scalar s, uint32_t factor)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s)) {
+      sum->constant += nir_scalar_as_uint(s) * factor;
+      return;
+   }
+   nir_op op = nir_scalar_is_alu(s) ? nir_scalar_alu_op(s) : nir_op_mov;
+   if (op == nir_op_ineg && sum->budget) {
+      sum->budget--;
+      add_to_sum(sum, nir_scalar_chase_alu_src(s, 0), -factor);
+      return;
+   }
+   if ((op == nir_op_iadd || op == nir_op_isub || op == nir_op_ior ||
+        op == nir_op_imul || op == nir_op_ishl) &&
+       sum->budget) {
+      sum->budget--;
+      nir_scalar x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar y = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (op == nir_op_isub) {
+         add_to_sum(sum, x, factor);
+         add_to_sum(sum, y, -factor);
+         return;
+      }
+      if (nir_scalar_is_const(x) && op != nir_op_ishl)
+         SWAP(x, y);
+      const bool by_const = nir_scalar_is_const(y);
+      const uint32_t c = by_const ? nir_scalar_as_uint(y) : 0;
+      /* Compilers write a sum without a carry as an ior. */
+      if (op == nir_op_iadd ||
+          (op == nir_op_ior && by_const && bits_clear(x, c))) {
+         add_to_sum(sum, x, factor);
+         add_to_sum(sum, y, factor);
+         return;
+      }
+      if (by_const && op != nir_op_ior) {
+         add_to_sum(sum, x, op == nir_op_imul ? factor * c : factor << (c & 31));
+         return;
+      }
+   }
+   for (unsigned i = 0; i < sum->count; i++) {
+      if (nir_scalar_equal(sum->values[i], s)) {
+         sum->factors[i] += factor;
+         return;
+      }
+   }
+   if (sum->count == ARRAY_SIZE(sum->values)) {
+      sum->too_long = true;
+      return;
+   }
+   sum->values[sum->count] = s;
+   sum->factors[sum->count++] = factor;
+}
+
+/* Whether the value, at the end of a turn, is phi plus a constant other than 0,
+ * the same on every way through the turn. */
+static bool
+adds_constant(nir_scalar value, nir_scalar phi, uint32_t *added,
+              unsigned *budget)
+{
+   value = nir_scalar_chase_movs(value);
+   nir_instr *instr = nir_def_instr(value.def);
+   if (instr->type == nir_instr_type_phi && value.def != phi.def &&
+       instr->block->index > nir_def_block(phi.def)->index && *budget) {
+      (*budget)--;
+      nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+         if (!adds_constant(nir_get_scalar(src->src.ssa, value.comp), phi,
+                            added, budget))
+            return false;
+      }
+      return true;
+   }
+   struct sum sum = {.budget = 32};
+   add_to_sum(&sum, value, 1);
+   if (sum.count != 1 || !nir_scalar_equal(sum.values[0], phi) ||
+       sum.factors[0] != 1 || !sum.constant ||
+       (*added && *added != sum.constant))
+      return false;
+   *added = sum.constant;
+   return true;
+}
+
+/* The constant that every turn of the loop adds to the value, else 0. */
+static uint32_t
+added_per_turn(nir_scalar s, nir_loop *loop)
+{
+   nir_instr *instr = nir_def_instr(s.def);
+   nir_block *first = nir_loop_first_block(loop);
+   if (instr->type != nir_instr_type_phi || instr->block != first)
+      return 0;
+   uint32_t added = 0;
+   unsigned budget = 16;
+   nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+      if (src->pred->index >= first->index &&
+          !adds_constant(nir_get_scalar(src->src.ssa, s.comp), s, &added,
+                         &budget))
+         return 0;
+   }
+   return added;
+}
+
+/* Whether step times a number of turns plus apart is never 0, for less than
+ * 2^23 turns: more would have to pass 2^32 to get there. */
+static bool
+turns_never_meet(uint32_t step, uint32_t apart)
+{
+   if (!step)
+      return false;
+   const uint32_t lowest_bit = step & -step;
+   if (!apart)
+      return lowest_bit <= 256;
+   const uint32_t size = MIN2(step, -step);
+   return (apart & (lowest_bit - 1)) ||
+          (size <= 256 && (int32_t)apart % (int32_t)size);
+}
+
+/* Whether the values always differ, as far as constants tell. With turns, a is
+ * from one turn of loop and b from another, else both are from one, and what
+ * they have in common has to be the same in all turns of loop and other. */
+static bool
+always_differ(nir_scalar a, nir_scalar b, nir_loop *loop, nir_loop *other,
+              bool turns)
+{
+   if (a.def->bit_size != 32 || b.def->bit_size != 32)
+      return false;
+   struct sum sum = {.budget = 32};
+   add_to_sum(&sum, a, 1);
+   struct sum apart = sum;
+   apart.budget = 32;
+   add_to_sum(&apart, b, -1);
+   if (sum.too_long || apart.too_long)
+      return false;
+   for (unsigned i = 0; i < apart.count; i++)
+      if (apart.factors[i])
+         return false;
+
+   uint32_t step = 0;
+   for (unsigned i = 0; i < sum.count; i++) {
+      const uint32_t added =
+         turns ? added_per_turn(sum.values[i], loop) * sum.factors[i] : 0;
+      step += added;
+      if (sum.factors[i] && !added &&
+          !(is_fixed(sum.values[i].def, loop) &&
+            is_fixed(sum.values[i].def, other)))
+         return false;
+   }
+   return turns ? turns_never_meet(step, apart.constant) : apart.constant != 0;
+}
+
+/* The index of a texel buffer without the bounds check of a layer that puts
+ * many views into one buffer: it stores to ~0 instead, which is no texel. */
+static nir_scalar
+skip_bounds_check(nir_scalar s)
+{
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_bcsel)
+      return s;
+   for (unsigned i = 1; i <= 2; i++) {
+      nir_scalar other = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+      if (nir_scalar_is_const(other) &&
+          nir_scalar_as_uint(other) == UINT32_MAX)
+         return nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 3 - i));
+   }
+   return s;
+}
+
+/* Whether the accesses are to different texels, or to different images. The
+ * loops and turns are those of always_differ(). Two descriptors are taken for
+ * two images: the order of accesses to one image through both is not kept.
+ * Descriptors differ if their variables do, unless both are Aliased, or if
+ * their indices into one variable do. */
+static bool
+are_apart(nir_intrinsic_instr *a, nir_intrinsic_instr *b, nir_loop *loop,
+          nir_loop *other, bool turns)
+{
+   nir_deref_instr *deref_a = nir_src_as_deref(a->src[0]);
+   nir_deref_instr *deref_b = nir_src_as_deref(b->src[0]);
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(a);
+   bool same_view =
+      nir_compare_derefs(deref_a, deref_b) & nir_derefs_equal_bit;
+   if (nir_intrinsic_get_var(a, 0) == nir_intrinsic_get_var(b, 0) &&
+       deref_a->deref_type == nir_deref_type_array) {
+      if (always_differ(nir_get_scalar(deref_a->arr.index.ssa, 0),
+                        nir_get_scalar(deref_b->arr.index.ssa, 0), loop, other,
+                        false))
+         return true;
+      same_view &= is_fixed(deref_a->arr.index.ssa, loop) &&
+                   is_fixed(deref_a->arr.index.ssa, other);
+   }
+
+   unsigned comps = MIN2(nir_image_intrinsic_coord_components(a),
+                         nir_image_intrinsic_coord_components(b));
+   /* Two views of one image may start at different layers, and two of one
+    * buffer at different texels. */
+   if (!same_view)
+      comps = dim == GLSL_SAMPLER_DIM_BUF
+                 ? 0
+                 : MIN3(comps, glsl_get_sampler_dim_coordinate_components(dim),
+                        2);
+   for (unsigned i = 0; i < comps; i++) {
+      nir_scalar x = nir_scalar_resolved(a->src[1].ssa, i);
+      nir_scalar y = nir_scalar_resolved(b->src[1].ssa, i);
+      if (dim == GLSL_SAMPLER_DIM_BUF) {
+         x = skip_bounds_check(x);
+         y = skip_bounds_check(y);
+      }
+      if (always_differ(x, y, loop, other, turns))
+         return true;
+   }
+   return false;
+}
+
+/* Whether an invocation may access with b, later, the texel it accessed with
+ * a, as far as the shader says. */
 static bool
 may_be_same_texel(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
 {
@@ -357,31 +577,19 @@ may_be_same_texel(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
        ((var_a->data.access | var_b->data.access) & ACCESS_RESTRICT))
       return false;
 
-   nir_loop *loop = outermost_loop(&a->instr);
-   nir_deref_instr *deref_a = nir_src_as_deref(a->src[0]);
-   nir_deref_instr *deref_b = nir_src_as_deref(b->src[0]);
-   if (var_a == var_b && deref_a->deref_type == nir_deref_type_array &&
-       always_differ(deref_a->arr.index.ssa, deref_b->arr.index.ssa, 0, loop))
-      return false;
+   nir_loop *only_a = outermost_loop(&a->instr, &b->instr);
+   nir_loop *only_b = outermost_loop(&b->instr, &a->instr);
+   if (a->instr.index < b->instr.index &&
+       !are_apart(a, b, only_a, only_b, false))
+      return true;
 
-   unsigned comps = MIN2(nir_image_intrinsic_coord_components(a),
-                         nir_image_intrinsic_coord_components(b));
-   /* Two views of one image may start at different layers, and two of one
-    * buffer at different texels. */
-   struct fixed_state state = {loop, 64};
-   if (!(nir_compare_derefs(deref_a, deref_b) & nir_derefs_equal_bit) ||
-       (loop && !src_is_fixed(&a->src[0], &state))) {
-      const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(a);
-      const unsigned shared =
-         dim == GLSL_SAMPLER_DIM_BUF
-            ? 0
-            : MIN2(glsl_get_sampler_dim_coordinate_components(dim), 2);
-      comps = MIN2(comps, shared);
-   }
-   for (unsigned i = 0; i < comps; i++)
-      if (always_differ(a->src[1].ssa, b->src[1].ssa, i, loop))
-         return false;
-   return true;
+   /* In different turns of a loop around both. */
+   nir_loop *loop = only_a ? loop_around(&only_a->cf_node)
+                           : loop_around(&a->instr.block->cf_node);
+   for (; loop; loop = loop_around(&loop->cf_node))
+      if (!are_apart(a, b, loop, NULL, true))
+         return true;
+   return false;
 }
 
 static void
@@ -393,8 +601,7 @@ collect_image_stores(nir_function_impl *impl, struct util_dynarray *stores)
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic == nir_intrinsic_image_deref_store &&
-             nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
+         if (intr->intrinsic == nir_intrinsic_image_deref_store)
             util_dynarray_append(stores, intr);
       }
    }
@@ -422,9 +629,8 @@ same_value(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
          return false;
    }
 
-   struct fixed_state state = {outermost_loop(&a->instr), 64};
-   return !state.loop || (src_is_fixed(&a->src[0], &state) &&
-                          src_is_fixed(&a->src[3], &state));
+   nir_loop *loop = outermost_loop(&a->instr, NULL);
+   return is_fixed(a->src[0].ssa, loop) && is_fixed(a->src[3].ssa, loop);
 }
 
 /* Fences the image of a store in the loop where the outermost loop ends. Only
@@ -434,7 +640,7 @@ same_value(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
 static void
 fence_after_loop(nir_intrinsic_instr *store)
 {
-   nir_loop *loop = outermost_loop(&store->instr);
+   nir_loop *loop = outermost_loop(&store->instr, NULL);
    nir_function_impl *impl = nir_cf_node_get_function(&loop->cf_node);
    nir_deref_instr *deref = nir_src_as_deref(store->src[0]);
    nir_variable *stored =
@@ -470,17 +676,16 @@ fence_after_loop(nir_intrinsic_instr *store)
  * read_write texture can be fenced, so an image whose store another one can
  * follow is no longer write-only, nor is that store: fence_image() fences it.
  * Images the shader reads are fenced after every store already. Stores of one
- * value through one descriptor need no fence. Texel buffers are left alone,
- * though Metal can keep the first store there too. Run after nir_opt_access
- * and before descriptors are lowered, while stores name their variable, and
- * after push constants are lowered: each store loads the base of its
- * descriptor's index on its own, often from one, and nir_opt_cse() merges only
- * lowered loads.
+ * value through one descriptor need no fence. Run after nir_opt_access and
+ * before descriptors are lowered, while stores name their variable, and after
+ * push constants are lowered: each store loads the base of its descriptor's
+ * index on its own, often from one, and nir_opt_cse() merges only lowered
+ * loads.
  *
- * Without fence_in_loops a turn of a loop has no fence for a write-only image:
- * a store in a loop is fenced once, where the outermost loop ends, and its
- * order with the stores of that loop is not kept. An image the shader reads
- * still has one after every store. */
+ * A store in a loop that only stores behind the loop can follow is fenced once,
+ * where the outermost loop ends. Without fence_in_loops every store in a loop
+ * is, and its order with the stores of that loop is not kept. An image the
+ * shader reads still has a fence after every store. */
 bool
 kk_nir_order_image_stores(nir_shader *nir, bool fence_in_loops)
 {
@@ -488,33 +693,47 @@ kk_nir_order_image_stores(nir_shader *nir, bool fence_in_loops)
    struct util_dynarray in_loops = UTIL_DYNARRAY_INIT;
    collect_image_stores(nir_shader_get_entrypoint(nir), &stores);
    bool progress = false;
+   /* What follows a continue is in the else branch of an if (false), so a way
+    * through the turn that never runs would count. */
+   if (util_dynarray_num_elements(&stores, nir_intrinsic_instr *))
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
    if (util_dynarray_num_elements(&stores, nir_intrinsic_instr *) > 1)
       NIR_PASS(progress, nir, nir_opt_cse);
 
-   /* The pass may have replaced the shader's instructions. */
+   /* The passes may have replaced the shader's instructions. */
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    collect_image_stores(impl, &stores);
    nir_metadata_require(impl,
                         nir_metadata_block_index | nir_metadata_instr_index);
    util_dynarray_foreach(&stores, nir_intrinsic_instr *, first) {
-      nir_loop *loop = fence_in_loops ? NULL : outermost_loop(&(*first)->instr);
-      if (loop && !(nir_intrinsic_access(*first) & ACCESS_NON_READABLE))
-         continue;
+      nir_loop *loop = outermost_loop(&(*first)->instr, NULL);
+      bool in_loop = false, later = false;
       util_dynarray_foreach(&stores, nir_intrinsic_instr *, next) {
-         if ((loop && outermost_loop(&(*next)->instr) == loop) ||
-             !can_follow(&(*first)->instr, &(*next)->instr) ||
-             !may_be_same_texel(*first, *next) ||
-             same_value(*first, *next))
+         if (!can_follow(&(*first)->instr, &(*next)->instr) ||
+             !may_be_same_texel(*first, *next) || same_value(*first, *next))
             continue;
-         nir_intrinsic_get_var(*first, 0)->data.access &= ~ACCESS_NON_READABLE;
-         if (loop)
-            util_dynarray_append(&in_loops, *first);
+         if (loop && outermost_loop(&(*next)->instr, NULL) == loop)
+            in_loop = true;
          else
-            nir_intrinsic_set_access(
-               *first, nir_intrinsic_access(*first) & ~ACCESS_NON_READABLE);
-         progress = true;
-         break;
+            later = true;
       }
+      in_loop &= fence_in_loops;
+      if (!in_loop && !later)
+         continue;
+      /* One fence behind the loop is enough if no turn needs one, but it is for
+       * one element of an array. */
+      const bool after_loop =
+         loop && !in_loop &&
+         (!fence_in_loops || is_fixed((*first)->src[0].ssa, loop));
+      if (after_loop && !(nir_intrinsic_access(*first) & ACCESS_NON_READABLE))
+         continue;
+      nir_intrinsic_get_var(*first, 0)->data.access &= ~ACCESS_NON_READABLE;
+      if (after_loop)
+         util_dynarray_append(&in_loops, *first);
+      else
+         nir_intrinsic_set_access(
+            *first, nir_intrinsic_access(*first) & ~ACCESS_NON_READABLE);
+      progress = true;
    }
    util_dynarray_fini(&stores);
    nir_progress(progress, impl, nir_metadata_control_flow);
