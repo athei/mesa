@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <vector>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -50,6 +51,7 @@
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/u_atomic.h"
 
@@ -1594,6 +1596,63 @@ protected:
       free(data);
    }
 
+   void reopen_without_evictions() {
+      close_cache();
+      os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64M", true);
+      open_cache();
+   }
+
+   /* Keeps a thread of the queue busy until disk_cache_destroy() has set its
+    * limit, and past one of 1 ns */
+   static void wait_for_the_limit(void *job, void *gdata, int thread_index) {
+      struct disk_cache *cache = (struct disk_cache *) job;
+      while (!p_atomic_read(&cache->drop_after_ns.value))
+         os_time_sleep(100);
+      os_time_sleep(1000);
+   }
+
+   void queue_puts(unsigned count) {
+      std::vector<uint32_t> data(4096);
+      for (unsigned i = 0; i < count; i++) {
+         cache_key key;
+         data[0] = i;
+         disk_cache_compute_key(cache, data.data(), 4 * data.size(), key);
+         disk_cache_put(cache, key, data.data(), 4 * data.size(), NULL);
+      }
+   }
+
+   static unsigned count_files(const std::string &path, bool tmp) {
+      unsigned count = 0;
+      for (unsigned i = 0; i < 256; i++) {
+         char name[16];
+         snprintf(name, sizeof(name), "/%02x", i);
+         DIR *dir = opendir((path + name).c_str());
+         if (!dir)
+            continue;
+         while (struct dirent *ent = readdir(dir)) {
+            if (ent->d_name[0] != '.')
+               count += (strstr(ent->d_name, ".tmp") != NULL) == tmp;
+         }
+         closedir(dir);
+      }
+      return count;
+   }
+
+   /* Destroys the cache with count items queued of which none is written yet */
+   void destroy_with_queue(unsigned count, uint64_t timeout_ns) {
+      struct util_queue_fence busy[4];
+      for (unsigned i = 0; i < ARRAY_SIZE(busy); i++) {
+         util_queue_fence_init(&busy[i]);
+         util_queue_add_job(&cache->cache_queue, cache, &busy[i],
+                            wait_for_the_limit, NULL, 0);
+      }
+      queue_puts(count);
+      disk_cache_limit_destroy(cache, timeout_ns);
+      close_cache();
+      for (unsigned i = 0; i < ARRAY_SIZE(busy); i++)
+         util_queue_fence_destroy(&busy[i]);
+   }
+
    std::string item_dir(const cache_key key) {
       char *filename = disk_cache_get_cache_filename(cache, key);
       std::string dir(filename);
@@ -1848,6 +1907,36 @@ TEST_F(CacheMultiFile, RecomputeRemovesStaleTmpFiles)
 
    EXPECT_EQ(counter(), expected);
    EXPECT_TRUE(does_cache_contain(cache, key));
+}
+
+TEST_F(CacheMultiFile, DestroyWritesTheWholeQueue)
+{
+   reopen_without_evictions();
+   const std::string path(cache->path);
+   queue_puts(500);
+   close_cache();
+
+   EXPECT_EQ(count_files(path, false), 500u);
+   EXPECT_EQ(count_files(path, true), 0u);
+}
+
+TEST_F(CacheMultiFile, DestroyWritesTheWholeQueueWithinItsLimit)
+{
+   reopen_without_evictions();
+   const std::string path(cache->path);
+   destroy_with_queue(500, UINT64_MAX);
+
+   EXPECT_EQ(count_files(path, false), 500u);
+}
+
+TEST_F(CacheMultiFile, DestroyDropsTheQueueAfterItsLimit)
+{
+   reopen_without_evictions();
+   const std::string path(cache->path);
+   destroy_with_queue(500, 1);
+
+   EXPECT_EQ(count_files(path, false), 0u);
+   EXPECT_EQ(count_files(path, true), 0u);
 }
 
 TEST_F(CacheMultiFile, IndexMappingHasGuardPages)

@@ -47,6 +47,7 @@
 #include "util/ralloc.h"
 #include "util/compiler.h"
 #include "util/log.h"
+#include "util/os_time.h"
 
 #include "disk_cache.h"
 #include "disk_cache_os.h"
@@ -333,6 +334,12 @@ disk_cache_destroy(struct disk_cache *cache)
    }
 
    if (cache && util_queue_is_initialized(&cache->cache_queue)) {
+      if (cache->destroy_timeout_ns) {
+         const int64_t now = os_time_get_nano();
+         p_atomic_set(&cache->drop_after_ns.value,
+                      now + MIN2(cache->destroy_timeout_ns,
+                                 (uint64_t)(INT64_MAX - now)));
+      }
       util_queue_finish(&cache->cache_queue);
       util_queue_destroy(&cache->cache_queue);
 
@@ -349,6 +356,12 @@ disk_cache_destroy(struct disk_cache *cache)
    }
 
    ralloc_free(cache);
+}
+
+void
+disk_cache_limit_destroy(struct disk_cache *cache, uint64_t timeout_ns)
+{
+   cache->destroy_timeout_ns = timeout_ns;
 }
 
 void
@@ -453,6 +466,11 @@ cache_put(void *job, void *gdata, int thread_index)
    unsigned i = 0;
    char *filename = NULL;
    struct disk_cache_put_job *dc_job = (struct disk_cache_put_job *) job;
+
+   const int64_t drop_after_ns =
+      p_atomic_read(&dc_job->cache->drop_after_ns.value);
+   if (drop_after_ns && os_time_get_nano() >= drop_after_ns)
+      return;
 
    if (dc_job->cache->blob_put_cb) {
       blob_put_compressed(dc_job->cache, dc_job->key, dc_job->data, dc_job->size);

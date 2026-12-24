@@ -65,6 +65,12 @@ struct disk_cache {
    /* Thread queue for compressing and writing cache entries to disk */
    struct util_queue cache_queue;
 
+   /* How long disk_cache_destroy() may write queued items, 0 for no limit */
+   uint64_t destroy_timeout_ns;
+
+   /* Set by disk_cache_destroy(): when to drop queued items, 0 for never */
+   p_atomic_int64_t drop_after_ns;
+
    struct foz_db foz_db;
 
    struct mesa_cache_db_multipart cache_db;

@@ -176,6 +176,15 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
 void
 disk_cache_destroy(struct disk_cache *cache);
 
+/**
+ * Limit the time disk_cache_destroy() spends on the items that are still
+ * queued to \timeout_ns. It drops the items no thread has started to write by
+ * then; an item is never written in part. Without a limit, or with 0, it
+ * writes them all.
+ */
+void
+disk_cache_limit_destroy(struct disk_cache *cache, uint64_t timeout_ns);
+
 /* Wait for all previous disk_cache_put() calls to be processed (used for unit
  * testing).
  */
@@ -289,6 +298,11 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
 
 static inline void
 disk_cache_destroy(struct disk_cache *cache)
+{
+}
+
+static inline void
+disk_cache_limit_destroy(struct disk_cache *cache, uint64_t timeout_ns)
 {
 }
 
