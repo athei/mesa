@@ -293,6 +293,23 @@ alu_funclike_precise(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
    alu_funclike(ctx, instr, name);
 }
 
+/* Prints a count of the bits of the source, <name>, or with a wide source
+ * <reversed_name> of its bits in reverse order, which gives the same. */
+static void
+alu_bit_count(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+              const char *name, const char *reversed_name)
+{
+   /* KK_WORKAROUND_25 */
+   const bool reverse = !(ctx->disabled_workarounds & BITFIELD64_BIT(25)) &&
+                        nir_src_bit_size(instr->src[0].src) >= 32;
+
+   P(ctx, "%s(", reverse ? reversed_name : name);
+   if (reverse)
+      P(ctx, "reverse_bits(");
+   alu_src_to_msl(ctx, instr, 0);
+   P(ctx, reverse ? "))" : ")");
+}
+
 #define ALU_BINOP(op)                                                          \
    do {                                                                        \
       alu_src_to_msl(ctx, instr, 0);                                           \
@@ -407,10 +424,10 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
       alu_funclike(ctx, instr, "reverse_bits");
       break;
    case nir_op_bit_count:
-      alu_funclike(ctx, instr, "popcount");
+      alu_bit_count(ctx, instr, "popcount", "popcount");
       break;
    case nir_op_uclz:
-      alu_funclike(ctx, instr, "clz");
+      alu_bit_count(ctx, instr, "clz", "ctz");
       break;
    case nir_op_ieq:
       ALU_BINOP("==");
