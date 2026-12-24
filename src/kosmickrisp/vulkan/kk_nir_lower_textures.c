@@ -1059,7 +1059,10 @@ struct load_order {
    bool found;
 };
 
-/* Whether accesses to first's texel behind the instruction are in order. */
+/* Whether accesses to first's texel behind the instruction are in order. Every
+ * Metal barrier over mem_texture keeps a load before what follows, at any
+ * scope, and nir_to_msl prints one for each barrier over images. For an atomic
+ * it prints them stronger. */
 static bool
 orders_first(struct load_order *order, nir_intrinsic_instr *intr, bool again)
 {
@@ -1068,7 +1071,8 @@ orders_first(struct load_order *order, nir_intrinsic_instr *intr, bool again)
              nir_intrinsic_memory_scope(intr) > SCOPE_INVOCATION;
    if (!is_image_load(order->first))
       return false;
-   /* The load is over before this atomic, which is before those behind it. */
+   /* The load is over before this atomic, and so before what is behind it, also
+    * if the atomic is on another texel. */
    if (is_image_atomic(intr))
       return !again && depends_on(intr, order->first) &&
              same_image(order->first, intr);
@@ -1088,21 +1092,27 @@ needs_fence(struct load_order *order, nir_intrinsic_instr *next, bool again)
    if (!is_image_load(first))
       return is_image_load(next) && !nir_def_is_unused(&next->def) &&
              may_be_same_texel(first, next);
-   return is_image_atomic(next) && may_be_same_texel(first, next) &&
+   return (is_image_atomic(next) ||
+           next->intrinsic == nir_intrinsic_image_deref_store) &&
+          may_be_same_texel(first, next) &&
           (again || !depends_on(next, first));
 }
 
-/* Puts the fence that keeps next after first right before it. */
+/* Puts the fence that keeps next after first right before it. After a load
+ * through another descriptor it is one over mem_texture: either image can be
+ * one Metal has no texture.fence() for, as that needs a read_write texture. */
 static void
 fence_before(nir_builder *b, nir_intrinsic_instr *first,
              nir_intrinsic_instr *next)
 {
    b->cursor = nir_before_instr(&next->instr);
-   if (!is_image_load(first) || !same_image(first, next)) {
+   const bool after_load = is_image_load(first);
+   if (!after_load || !same_image(first, next)) {
       nir_barrier(b, .execution_scope = SCOPE_NONE,
                   .memory_scope = SCOPE_DEVICE,
                   .memory_semantics = NIR_MEMORY_ACQ_REL,
-                  .memory_modes = nir_var_mem_ssbo | nir_var_image);
+                  .memory_modes =
+                     nir_var_image | (after_load ? 0 : nir_var_mem_ssbo));
       return;
    }
    const nir_alu_type type =
@@ -1182,10 +1192,11 @@ order_loads(nir_shader *nir, struct image_accesses *images, bool fence)
 
 /* Metal does not order a texture's read() after the thread's own atomic or
  * atomic_store() on the texel, and texture.fence() does not help: only a fence
- * over both memories at device scope does. Nor does it order an atomic or
- * atomic_store() after the thread's own read(), which can return the later
- * value, but there texture.fence() is enough, and nothing is needed if the
- * later access uses what was read. Vulkan orders all of them by program order.
+ * over both memories at device scope does. Nor does it order an atomic,
+ * atomic_store() or write() after the thread's own read(), which can return the
+ * later value, but there texture.fence() is enough, and nothing is needed if
+ * the later access uses what was read. Vulkan orders all of them by program
+ * order.
  * Run after the passes that order stores, which decide what is an atomic store
  * and which stores fence_image() fences. */
 bool
