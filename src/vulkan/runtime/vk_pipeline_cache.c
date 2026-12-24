@@ -602,15 +602,18 @@ vk_pipeline_cache_load(struct vk_pipeline_cache *cache,
       const struct vk_pipeline_cache_object_ops *ops =
          find_ops_for_type(cache->base.device->physical, type);
 
+      /* The application keeps this data and may load it many times, so it
+       * does not go into the disk cache.
+       */
       struct vk_pipeline_cache_object *object =
-         vk_pipeline_cache_create_and_insert_object(cache, key_data, key_size,
-                                                    data, data_size, ops);
-
+         vk_pipeline_cache_object_deserialize(cache, key_data, key_size,
+                                              data, data_size, ops);
       if (object == NULL) {
          vk_pipeline_cache_log(cache, "Failed to load pipeline cache object");
          continue;
       }
 
+      object = vk_pipeline_cache_insert_object(cache, object);
       vk_pipeline_cache_object_unref(cache->base.device, object);
    }
 }
