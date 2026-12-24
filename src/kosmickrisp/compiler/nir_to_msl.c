@@ -950,10 +950,29 @@ aligned_offset_unit_shift(struct nir_to_msl_ctx *ctx,
                offset_unit_shift(ctx, nir_get_scalar(offset->ssa, 0)));
 }
 
-static const char *
-offset_unit_type(unsigned shift)
+/* As aligned_offset_unit_shift, for a bounded load of <size> bytes. Units of
+ * up to 16 bytes that divide the size allow the check and the address to use
+ * the same shifted offset. */
+static unsigned
+bounded_offset_unit_shift(struct nir_to_msl_ctx *ctx,
+                          nir_intrinsic_instr *instr, unsigned size)
 {
-   static const char *const types[] = {"uchar", "ushort", "uint"};
+   /* KK_WORKAROUND_22 */
+   if (ctx->disabled_workarounds & BITFIELD64_BIT(22))
+      return 0;
+   const unsigned known = nir_def_num_lsb_zero(
+      &ctx->numlsb_ht, nir_get_scalar(instr->src[1].ssa, 0));
+   return MAX2(aligned_offset_unit_shift(ctx, instr, &instr->src[1]),
+               MIN3(known, ffs(size) - 1, 4));
+}
+
+/* The type of a pointer to units of 1 << shift bytes. The base of an address
+ * may be aligned to 4 bytes only, so larger units are arrays. */
+static const char *
+offset_unit_pointer(unsigned shift)
+{
+   static const char *const types[] = {"uchar*", "ushort*", "uint*",
+                                       "uchar(*)[8]", "uchar(*)[16]"};
    return types[shift];
 }
 
@@ -1028,7 +1047,7 @@ global_address_to_msl(struct nir_to_msl_ctx *ctx, nir_src *src,
          if (scale) {
             P(ctx, "((%s uchar(*)[%u])(", space, 1u << scale);
          } else {
-            P(ctx, "((%s %s*)(", space, offset_unit_type(unit));
+            P(ctx, "((%s %s)(", space, offset_unit_pointer(unit));
          }
          alu_src_to_msl(ctx, add, !i);
          for (unsigned j = 0; j < base_count; j++) {
@@ -1091,15 +1110,14 @@ src_to_packed_load(struct nir_to_msl_ctx *ctx, nir_src *src,
    P(ctx, ")");
 }
 
-/* Prints src[0] + src[1], a 64-bit address and a 32-bit offset. */
+/* Prints src[0] + src[1], a 64-bit address and a 32-bit offset that is a
+ * multiple of 1 << shift. */
 static void
 offset_address_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
-                      const char *space)
+                      const char *space, unsigned shift)
 {
-   const unsigned shift = aligned_offset_unit_shift(ctx, instr, &instr->src[1]);
-
    if (shift)
-      P(ctx, "(%s %s*)", space, offset_unit_type(shift));
+      P(ctx, "(%s %s)", space, offset_unit_pointer(shift));
    src_to_msl(ctx, &instr->src[0]);
    P(ctx, shift ? " + (" : " + ");
    src_to_msl(ctx, &instr->src[1]);
@@ -1114,7 +1132,7 @@ offset_address_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
 static void
 src_to_packed_load_offset(struct nir_to_msl_ctx *ctx,
                           nir_intrinsic_instr *instr, const char *addressing,
-                          const char *type)
+                          const char *type, unsigned shift)
 {
    const uint32_t component_count = instr->def.num_components;
 
@@ -1124,7 +1142,8 @@ src_to_packed_load_offset(struct nir_to_msl_ctx *ctx,
       P(ctx, "%s(*(%s packed_%s*)(", type, addressing, type);
    }
    offset_address_to_msl(ctx, instr,
-                         strstr(addressing, "constant") ? "constant" : "device");
+                         strstr(addressing, "constant") ? "constant" : "device",
+                         shift);
    P(ctx, "))");
 }
 
@@ -1361,25 +1380,39 @@ global_access_qualifier(struct nir_to_msl_ctx *ctx,
 }
 
 /* Prints "<condition> ? <load> : 0" for a bounded load: the load happens only
- * when its last byte is below the bound. The offset is clamped first so that
- * adding the size cannot wrap around. */
+ * when its last byte is below the bound. When the size of the load is a
+ * multiple of the units the address is printed in, the check counts in those
+ * units too: the shifted offset is then the only one the shader needs, and
+ * adding the size to it cannot wrap around. Otherwise the offset is clamped
+ * first. */
 static void
 bounded_load_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
                     const char *qualifier)
 {
    const char *type = msl_type_for_def(ctx->types, &instr->def);
    const unsigned num_components = instr->def.num_components;
-   unsigned last = num_components * instr->def.bit_size / 8 - 1;
+   const unsigned size = num_components * instr->def.bit_size / 8;
+   const unsigned last = size - 1;
+   const unsigned shift = bounded_offset_unit_shift(ctx, instr, size);
+   const bool check_units = shift && !(size & BITFIELD_MASK(shift));
 
-   if (last == 0) {
+   if (check_units) {
+      P(ctx, "(");
+      src_to_msl(ctx, &instr->src[1]);
+      P(ctx, " >> %uu)", shift);
+      if (size >> shift > 1)
+         P(ctx, " + %uu", (size >> shift) - 1);
+   } else if (last == 0) {
       src_to_msl(ctx, &instr->src[1]);
    } else {
       P(ctx, "min(");
       src_to_msl(ctx, &instr->src[1]);
       P(ctx, ", %uu) + %uu", UINT32_MAX - last, last);
    }
-   P(ctx, " < ");
+   P(ctx, check_units ? " < (" : " < ");
    src_to_msl(ctx, &instr->src[2]);
+   if (check_units)
+      P(ctx, " >> %uu)", shift);
    P(ctx, " ? ");
    if (nir_intrinsic_access(instr) & ACCESS_ATOMIC) {
       /* The components are elements of the pointer, so that their offset is
@@ -1396,12 +1429,12 @@ bounded_load_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
          }
          P(ctx, "atomic_load_explicit((%s atomic_%s*)(", qualifier,
            msl_component_type_for_def(ctx->types, &instr->def));
-         offset_address_to_msl(ctx, instr, "device");
+         offset_address_to_msl(ctx, instr, "device", shift);
          P(ctx, ") + %u, memory_order_relaxed)", i);
       }
       P(ctx, ")");
    } else {
-      src_to_packed_load_offset(ctx, instr, qualifier, type);
+      src_to_packed_load_offset(ctx, instr, qualifier, type, shift);
    }
    P(ctx, " : %s(0);\n", type);
 }
@@ -1414,8 +1447,8 @@ load_constant_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
    if (base)
       shift = MIN2(shift, ffs(base) - 1);
 
-   P(ctx, "*(constant %s*)((constant %s*)constant_data + %u + (",
-     msl_type_for_def(ctx->types, &instr->def), offset_unit_type(shift),
+   P(ctx, "*(constant %s*)((constant %s)constant_data + %u + (",
+     msl_type_for_def(ctx->types, &instr->def), offset_unit_pointer(shift),
      base >> shift);
    src_to_msl(ctx, &instr->src[0]);
    P(ctx, " >> %uu));\n", shift);
@@ -1712,8 +1745,9 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
          global_access_qualifier(ctx, nir_intrinsic_access(instr)));
       break;
    case nir_intrinsic_load_global_constant_offset: {
-      src_to_packed_load_offset(ctx, instr, "constant",
-                                msl_type_for_def(ctx->types, &instr->def));
+      src_to_packed_load_offset(
+         ctx, instr, "constant", msl_type_for_def(ctx->types, &instr->def),
+         aligned_offset_unit_shift(ctx, instr, &instr->src[1]));
       P(ctx, ";\n");
       break;
    }
