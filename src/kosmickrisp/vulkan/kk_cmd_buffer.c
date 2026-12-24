@@ -85,6 +85,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    }
    util_dynarray_clear(&cmd->metal.done_bufs);
    cmd->metal.cmd_buf_used = false;
+   cmd->metal.cmd_buf_passes = 0u;
    cmd->metal.cmd_buf_debug_depth = 0u;
    cmd->metal.pre_render_active = false;
 }
@@ -327,6 +328,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    }
    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
    cmd->metal.cmd_buf_used = false;
+   cmd->metal.cmd_buf_passes = 0u;
    cmd->metal.cmd_buf_debug_depth = 0u;
    cmd->metal.pre_render_active = false;
 
@@ -546,6 +548,13 @@ kk_ts_run_end(struct kk_cmd_buffer *cmd)
    cmd->ts_shared.heap = NULL;
 }
 
+/* The render encoders a Metal command buffer gets at most. Metal does not run
+ * one that has too many: on an M5 Max 36864 fail right after the commit with
+ * MTL_COMMAND_QUEUE_ERROR_TIMEOUT, and 36352 run, with one draw each or eight.
+ * Compute encoders take room as well, but less: 65536 run. The limit is not one
+ * of the commit, which can have more in several command buffers. */
+#define KK_MAX_CMD_BUF_PASSES 4096u
+
 void
 cs_start_render(struct kk_cmd_buffer *cmd)
 {
@@ -556,11 +565,13 @@ cs_start_render(struct kk_cmd_buffer *cmd)
    /* Ensure no other active encoder, aka compute */
    cs_end(cmd);
 
-   /* Start the render encoder in a new Metal command buffer, so that a
-    * pre-render command buffer can run right before it. Only once the command
-    * buffer has asked for one: each split costs an end and a begin and grows
-    * the commit. */
-   if (cmd->metal.cmd_buf_used && cmd->wants_pre_render) {
+   /* Start the render encoder in a new Metal command buffer when this one is
+    * full, or so that a pre-render command buffer can run right before it. The
+    * latter only once the command buffer has asked for one: each split costs an
+    * end and a begin and grows the commit. */
+   if (cmd->metal.cmd_buf_used &&
+       (cmd->wants_pre_render ||
+        cmd->metal.cmd_buf_passes >= KK_MAX_CMD_BUF_PASSES)) {
       struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
       mtl_command_buffer *next_cb = kk_cmd_pool_get_cmd_buf(pool);
       if (likely(next_cb)) {
@@ -586,8 +597,10 @@ cs_start_render(struct kk_cmd_buffer *cmd)
             }
          }
          cmd->metal.cmd_buf_used = false;
+         cmd->metal.cmd_buf_passes = 0u;
       }
    }
+   cmd->metal.cmd_buf_passes++;
 
    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
       cmd->metal.cmd_buf, state->render_pass_descriptor);
