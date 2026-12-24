@@ -34,6 +34,8 @@ struct kk_commit_data {
    struct kk_queue *queue;
    /* The queue's re-recorded copy, or NULL for the application's own. */
    struct kk_cmd_buffer *cmd;
+   /* The queue's own command buffer for the mappings of a sparse bind */
+   bool sparse_bind;
    uint64_t commit_ns;
    struct kk_queue_waits waits;
 };
@@ -180,6 +182,7 @@ kk_queue_begin_commit_locked(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
 
    commit->queue = queue;
    commit->cmd = cmd;
+   commit->sparse_bind = false;
    commit->commit_ns = kk_queue_uptime_ns();
    /* The references to the events move with them. */
    commit->waits = queue->waits;
@@ -244,7 +247,8 @@ kk_queue_describe_commit_locked(struct kk_queue *queue,
                                 uint64_t now_ns)
 {
    char *text = ralloc_asprintf(
-      NULL, "committed %.1f s ago, command buffers outstanding: %u, waits:",
+      NULL, "%scommitted %.1f s ago, command buffers outstanding: %u, waits:",
+      commit->sparse_bind ? "sparse bind " : "",
       (double)(now_ns - commit->commit_ns) / 1e9, queue->work_in_flight);
 
    if (text != NULL)
@@ -741,6 +745,37 @@ kk_queue_bind_sparse(struct kk_queue *queue, struct vk_queue_submit *submit,
    util_dynarray_fini(&deferred);
 }
 
+/* Maps the memory and commits the command buffer that later work waits for the
+ * mappings with. Its record comes first, so that nothing is mapped without. */
+static VkResult
+kk_queue_submit_sparse_bind(struct kk_queue *queue,
+                            struct vk_queue_submit *submit)
+{
+   struct kk_device *dev = kk_queue_device(queue);
+
+   mtx_lock(&queue->mutex);
+   struct kk_commit_data *commit = kk_queue_begin_commit_locked(queue, NULL);
+   if (commit != NULL)
+      commit->sparse_bind = true;
+   mtx_unlock(&queue->mutex);
+   if (commit == NULL)
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct util_dynarray fills = UTIL_DYNARRAY_INIT;
+   kk_queue_bind_sparse(queue, submit, &fills);
+
+   mtl_commit_options *options = mtl_new_commit_options();
+   mtl_commit_options_add_feedback_handler(options, commit_callback, commit);
+   mtl_command_queue_commit_mapping_barrier(
+      queue->mtl_handle, dev->mtl_handle,
+      dev->sparse_residency.bo ? dev->sparse_residency.bo->map : NULL,
+      util_dynarray_begin(&fills),
+      util_dynarray_num_elements(&fills, struct mtl_buffer_fill), options);
+   mtl_release(options);
+   util_dynarray_fini(&fills);
+   return VK_SUCCESS;
+}
+
 static VkResult kk_queue_submit_locked(struct kk_queue *queue,
                                        struct vk_queue_submit *submit);
 
@@ -794,14 +829,9 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
    kk_device_make_resources_resident(dev);
 
    if (vk_queue_submit_has_bind(submit)) {
-      struct util_dynarray fills = UTIL_DYNARRAY_INIT;
-      kk_queue_bind_sparse(queue, submit, &fills);
-      mtl_command_queue_commit_mapping_barrier(
-         queue->mtl_handle, dev->mtl_handle,
-         dev->sparse_residency.bo ? dev->sparse_residency.bo->map : NULL,
-         util_dynarray_begin(&fills),
-         util_dynarray_num_elements(&fills, struct mtl_buffer_fill));
-      util_dynarray_fini(&fills);
+      VkResult result = kk_queue_submit_sparse_bind(queue, submit);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
