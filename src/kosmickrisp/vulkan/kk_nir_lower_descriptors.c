@@ -372,6 +372,21 @@ load_resource_deref_desc(nir_builder *b, unsigned num_components,
                           offset_B, ctx);
 }
 
+/* Metal's texture of a texel buffer can start before the view. An index near
+ * 2^32 must not wrap into the texels between the two, so it stays at the
+ * highest index, which is out of every texture's bounds. That only holds for
+ * 32 bits: a texel buffer can have more than 2^16 texels. */
+static nir_def *
+texel_buffer_index(nir_builder *b, nir_deref_instr *deref, nir_def *index,
+                   const struct lower_descriptors_ctx *ctx)
+{
+   nir_def *offset = load_resource_deref_desc(
+      b, 1, 32, deref,
+      offsetof(struct kk_storage_image_descriptor, buffer_offset_el), ctx);
+   return nir_uadd_sat(b, nir_u2u32(b, index),
+                       nir_iand_imm(b, offset, KK_TEXEL_BUFFER_OFFSET_MASK));
+}
+
 static bool
 lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
                    const struct lower_descriptors_ctx *ctx)
@@ -393,14 +408,9 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
       if (intr->intrinsic != nir_intrinsic_image_deref_samples &&
           intr->intrinsic != nir_intrinsic_image_deref_levels &&
           intr->intrinsic != nir_intrinsic_image_deref_fence_kk) {
-         nir_def *coord = intr->src[1].ssa;
-         nir_def *offset = load_resource_deref_desc(
-            b, 1, 32, deref,
-            offsetof(struct kk_storage_image_descriptor, buffer_offset_el),
-            ctx);
-         offset = nir_iand_imm(b, offset, KK_TEXEL_BUFFER_OFFSET_MASK);
-         nir_def *x = nir_iadd(b, nir_channel(b, coord, 0),
-                               nir_u2uN(b, offset, coord->bit_size));
+         nir_def *coord = nir_u2u32(b, intr->src[1].ssa);
+         nir_def *x =
+            texel_buffer_index(b, deref, nir_channel(b, coord, 0), ctx);
          nir_src_rewrite(&intr->src[1], nir_vector_insert_imm(b, coord, x, 0));
       }
    }
@@ -575,13 +585,8 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
       int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
       if (coord_idx >= 0) {
          nir_def *coord = tex->src[coord_idx].src.ssa;
-         nir_def *offset = load_resource_deref_desc(
-            b, 1, 32, deref,
-            offsetof(struct kk_storage_image_descriptor, buffer_offset_el),
-            ctx);
-         offset = nir_iand_imm(b, offset, KK_TEXEL_BUFFER_OFFSET_MASK);
          nir_src_rewrite(&tex->src[coord_idx].src,
-                         nir_iadd(b, coord, nir_u2uN(b, offset, coord->bit_size)));
+                         texel_buffer_index(b, deref, coord, ctx));
       }
    }
 
