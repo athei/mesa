@@ -13,11 +13,93 @@
 #include <Metal/MTL4RenderPipeline.h>
 #include <Metal/MTLDevice.h>
 
+#include <objc/runtime.h>
+
+#include <inttypes.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+
+#include "util/log.h"
+
+#define XXH_INLINE_ALL
+#include "util/xxhash.h"
+
+/* All compiles of a process share one compiler service. A shader that crashes
+ * it interrupts the compiles beside it, and Metal gives a compile up after
+ * four interruptions. An interrupted compile gets one more try while no other
+ * compile runs, so that only the shader that crashes the service fails.
+ *
+ * Compiles hold the lock shared, retries exclusively. It covers one
+ * synchronous call into Metal and the use of given_up, and nothing that waits
+ * for another thread of the process. */
+static pthread_rwlock_t compile_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+/* The names of what was interrupted in its retry too, and so does not stop the
+ * other compiles again. Changed with the lock held exclusively. */
+static NSMutableSet<NSString *> *given_up;
+
+static bool
+was_interrupted(NSError *error)
+{
+   /* The code is that of any other compile error */
+   return [error.localizedDescription containsString:@"XPC_ERROR_CONNECTION_INTERRUPTED"];
+}
+
+/* get_name names the source and all options of the compile. */
+static id
+compile_with_retry(NSString * (^get_name)(void), NSError **error, id (^compile)(NSError **))
+{
+   pthread_rwlock_rdlock(&compile_lock);
+   id result = compile(error);
+   pthread_rwlock_unlock(&compile_lock);
+
+   if (result != nil || !was_interrupted(*error))
+      return result;
+
+   NSString *name = get_name();
+   pthread_rwlock_rdlock(&compile_lock);
+   bool retry = ![given_up containsObject:name];
+   pthread_rwlock_unlock(&compile_lock);
+   if (!retry)
+      return nil;
+
+   const char *outcome = "it compiled on its own";
+   pthread_rwlock_wrlock(&compile_lock);
+   /* Another thread may have given it up in the meantime */
+   retry = ![given_up containsObject:name];
+   if (retry) {
+      result = compile(error);
+      if (result == nil && was_interrupted(*error)) {
+         outcome = "it was on its own too";
+         if (given_up == nil)
+            given_up = [NSMutableSet new];
+         [given_up addObject:name];
+      } else if (result == nil) {
+         outcome = "on its own it has another error";
+      }
+   }
+   pthread_rwlock_unlock(&compile_lock);
+
+   if (retry)
+      mesa_logw("Metal's compiler was interrupted at the %s; %s", [name UTF8String], outcome);
+
+   return result;
+}
+
+/* The key of a library's hash of its source and options */
+static const char library_hash_key;
+
+static uint64_t
+function_hash(MTL4FunctionDescriptor *function)
+{
+   id<MTLLibrary> lib = ((MTL4LibraryFunctionDescriptor *)function).library;
+   return [objc_getAssociatedObject(lib, &library_hash_key) unsignedLongLongValue];
+}
 
 /* Compiler */
 mtl_compiler *
@@ -61,8 +143,13 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
       desc.source = ns_src;
       desc.options = opts;
 
-      NSError *error;
-      id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
+      const uint32_t options[] = {msl_version, math_mode, math_fp_fns, preserve_invariance};
+      uint64_t hash = XXH64(src, strlen(src), XXH64(options, sizeof(options), 0));
+
+      NSError *error = nil;
+      id<MTLLibrary> lib = compile_with_retry(
+         ^{ return [NSString stringWithFormat:@"library %016" PRIx64, hash]; }, &error,
+         ^id(NSError **err) { return [comp newLibraryWithDescriptor:desc error:err]; });
 
       if (lib == nil) {
          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);
@@ -80,6 +167,9 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
             }
          }
       }
+
+      if (lib != nil)
+         objc_setAssociatedObject(lib, &library_hash_key, @(hash), OBJC_ASSOCIATION_RETAIN);
 
       return lib;
    }
@@ -112,9 +202,16 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
       desc.computeFunctionDescriptor = (MTL4FunctionDescriptor *)function;
       desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
 
-      NSError *error;
-      id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil
-                                                                                   error:&error];
+      NSError *error = nil;
+      id<MTLComputePipelineState> pipeline = compile_with_retry(
+         ^{
+            return [NSString stringWithFormat:@"compute pipeline of library %016" PRIx64 " for %" PRIu64 " threads",
+                                              function_hash(desc.computeFunctionDescriptor),
+                                              max_total_threads_per_threadgroup];
+         },
+         &error, ^id(NSError **err) {
+            return [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil error:err];
+         });
 
       if (pipeline == nil) {
          fprintf(stderr, "Failed to create MTLComputePipelineState: %s\n", [error.localizedDescription UTF8String]);
@@ -260,6 +357,40 @@ mtl_render_pipeline_descriptor_set_support_indirect_command_buffers(mtl_render_p
    }
 }
 
+/* Covers all that the functions above set, apart from the shaders */
+static uint64_t
+render_options_hash(MTL4RenderPipelineDescriptor *desc)
+{
+   const uint64_t options[] = {
+      desc.inputPrimitiveTopology,
+      desc.rasterSampleCount,
+      desc.alphaToCoverageState,
+      desc.alphaToOneState,
+      desc.rasterizationEnabled,
+      desc.maxVertexAmplificationCount,
+      desc.supportIndirectCommandBuffers,
+   };
+   uint64_t hash = XXH64(options, sizeof(options), 0);
+
+   for (uint32_t i = 0; i < 8; i++) {
+      MTL4RenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[i];
+      const uint64_t attachment[] = {
+         att.pixelFormat,
+         att.writeMask,
+         att.blendingState,
+         att.sourceRGBBlendFactor,
+         att.destinationRGBBlendFactor,
+         att.rgbBlendOperation,
+         att.sourceAlphaBlendFactor,
+         att.destinationAlphaBlendFactor,
+         att.alphaBlendOperation,
+      };
+      hash = XXH64(attachment, sizeof(attachment), hash);
+   }
+
+   return hash;
+}
+
 /* Render pipeline */
 mtl_render_pipeline_state *
 mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *descriptor,
@@ -270,8 +401,17 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
 
       NSError *error = nil;
-      id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
-                                                                                 error:&error];
+      id<MTLRenderPipelineState> pipeline = compile_with_retry(
+         ^{
+            return [NSString stringWithFormat:@"render pipeline of libraries %016" PRIx64 " and %016" PRIx64
+                                               " with options %016" PRIx64,
+                                              function_hash(desc.vertexFunctionDescriptor),
+                                              function_hash(desc.fragmentFunctionDescriptor),
+                                              render_options_hash(desc)];
+         },
+         &error, ^id(NSError **err) {
+            return [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil error:err];
+         });
 
       if (pipeline == nil && report_failure) {
          fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
