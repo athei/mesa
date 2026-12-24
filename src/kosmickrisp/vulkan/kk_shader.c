@@ -1364,6 +1364,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
                                  nir->info.stage == MESA_SHADER_TESS_EVAL) &&
                                 !emulated_stage;
    NIR_PASS(_, nir, kk_nir_order_image_stores, !vertex_function);
+   NIR_PASS(_, nir, kk_nir_order_loads);
 
    NIR_PASS(_, nir, nir_lower_memory_model);
 

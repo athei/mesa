@@ -861,20 +861,6 @@ has_atomic_texture(nir_function_impl *impl, nir_intrinsic_instr *store,
    return false;
 }
 
-/* Lets fence_image() pass over an atomic or atomic store no load can follow. */
-static void
-fence_only_for_loads(nir_intrinsic_instr *atomic,
-                     const struct util_dynarray *loads)
-{
-   util_dynarray_foreach(loads, nir_intrinsic_instr *, load) {
-      if (can_follow(&atomic->instr, &(*load)->instr) &&
-          may_be_same_texel(atomic, *load))
-         return;
-   }
-   nir_intrinsic_set_access(atomic,
-                            nir_intrinsic_access(atomic) | ACCESS_NON_READABLE);
-}
-
 /* Metal does not order texture.write() after an invocation's own atomic on the
  * texel, not even with texture.fence() between them, and the atomic's result
  * can stay. Vulkan orders the two by program order. Metal has atomic_store()
@@ -909,7 +895,7 @@ kk_nir_order_stores_after_atomics(nir_shader *nir)
       nir_function_impl *impl = nir_shader_get_entrypoint(nir);
       collect_image_accesses(impl, &images);
       nir_builder b = nir_builder_create(impl);
-      bool atomic_stores = false, again;
+      bool again;
       do {
          again = false;
          util_dynarray_foreach(&images.stores, nir_intrinsic_instr *, store) {
@@ -921,7 +907,7 @@ kk_nir_order_stores_after_atomics(nir_shader *nir)
                 has_atomic_texture(impl, *store, &images.atomics)) {
                nir_intrinsic_set_access(*store, access | ACCESS_ATOMIC);
                util_dynarray_append(&images.atomics, *store);
-               atomic_stores = again = true;
+               again = true;
             }
          }
       } while (again);
@@ -935,10 +921,6 @@ kk_nir_order_stores_after_atomics(nir_shader *nir)
                         .memory_modes = nir_var_mem_ssbo);
          }
       }
-      if (atomic_stores) {
-         util_dynarray_foreach(&images.atomics, nir_intrinsic_instr *, atomic)
-            fence_only_for_loads(*atomic, &images.loads);
-      }
       nir_progress(true, impl, nir_metadata_control_flow);
    }
    util_dynarray_fini(&images.atomics);
@@ -948,13 +930,299 @@ kk_nir_order_stores_after_atomics(nir_shader *nir)
 }
 
 static bool
+is_image_load(const nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_image_deref_load ||
+          intr->intrinsic == nir_intrinsic_image_deref_sparse_load;
+}
+
+static bool
+is_image_atomic(const nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+          intr->intrinsic == nir_intrinsic_image_deref_atomic_swap ||
+          (intr->intrinsic == nir_intrinsic_image_deref_store &&
+           (nir_intrinsic_access(intr) & ACCESS_ATOMIC));
+}
+
+enum input_kind { INPUT_NEW, INPUT_UNRELATED, INPUT_COMPUTED };
+
+struct input_state {
+   nir_def *def;
+   /* The kind of each value looked at, by its index. A value can be reached in
+    * many ways. */
+   uint8_t *kinds;
+   /* Values left to look at. */
+   unsigned budget;
+};
+
+/* Whether an invocation can come from one block to the other and not pass the
+ * block stop. */
+static bool
+can_reach(nir_block *from, const nir_block *to, const nir_block *stop,
+          BITSET_WORD *seen)
+{
+   if (from == to)
+      return true;
+   for (unsigned i = 0; i < ARRAY_SIZE(from->successors); i++) {
+      nir_block *next = from->successors[i];
+      if (!next || next == stop || BITSET_TEST(seen, next->index))
+         continue;
+      BITSET_SET(seen, next->index);
+      if (can_reach(next, to, stop, seen))
+         return true;
+   }
+   return false;
+}
+
+static bool
+def_can_reach(nir_def *def, nir_block *to, const nir_block *stop)
+{
+   const nir_function_impl *impl = nir_cf_node_get_function(&to->cf_node);
+   BITSET_WORD *seen =
+      rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(impl->num_blocks + 1));
+   const bool reaches = can_reach(nir_def_block(def), to, stop, seen);
+   ralloc_free(seen);
+   return reaches;
+}
+
+/* Whether the value is not computed from state->def, on some way from there to
+ * its use. Not knowing it is not. */
+static bool
+src_is_unrelated(nir_src *src, void *data)
+{
+   struct input_state *state = data;
+   if (src->ssa == state->def)
+      return false;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   if (instr->type != nir_instr_type_alu && instr->type != nir_instr_type_phi)
+      return true;
+   uint8_t *kind = &state->kinds[src->ssa->index];
+   if (*kind != INPUT_NEW)
+      return *kind == INPUT_UNRELATED;
+   /* Also while a loop leads back to it. */
+   *kind = INPUT_UNRELATED;
+   if (!state->budget)
+      return true;
+   state->budget--;
+
+   bool unrelated = false;
+   if (instr->type == nir_instr_type_alu) {
+      unrelated = nir_foreach_src(instr, src_is_unrelated, state);
+   } else {
+      nir_foreach_phi_src(way, nir_instr_as_phi(instr)) {
+         if (src_is_unrelated(&way->src, state) &&
+             def_can_reach(state->def, way->pred, instr->block)) {
+            unrelated = true;
+            break;
+         }
+      }
+   }
+   if (!unrelated)
+      *kind = INPUT_COMPUTED;
+   return unrelated;
+}
+
+/* Whether the access gets its texel or its value from the load. */
+static bool
+depends_on(nir_intrinsic_instr *access, nir_intrinsic_instr *load)
+{
+   const nir_function_impl *impl =
+      nir_cf_node_get_function(&load->instr.block->cf_node);
+   struct input_state state = {
+      &load->def, rzalloc_array(NULL, uint8_t, impl->ssa_alloc), 256};
+   const bool depends =
+      !nir_foreach_src(&access->instr, src_is_unrelated, &state);
+   ralloc_free(state.kinds);
+   return depends;
+}
+
+/* Whether the accesses are through one descriptor, in all turns of the loops
+ * around a. */
+static bool
+same_image(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
+{
+   return (nir_compare_derefs(nir_src_as_deref(a->src[0]),
+                              nir_src_as_deref(b->src[0])) &
+           nir_derefs_equal_bit) &&
+          is_fixed(a->src[0].ssa, outermost_loop(&a->instr, NULL));
+}
+
+struct load_order {
+   nir_builder b;
+   /* A load, or an atomic or atomic store. */
+   nir_intrinsic_instr *first;
+   /* Blocks seen, twice: before and after another run of first. */
+   BITSET_WORD *seen;
+   /* Whether to put the fences, or only to look for the need of one. */
+   bool fence;
+   bool found;
+};
+
+/* Whether accesses to first's texel behind the instruction are in order. */
+static bool
+orders_first(struct load_order *order, nir_intrinsic_instr *intr, bool again)
+{
+   if (intr->intrinsic == nir_intrinsic_barrier)
+      return (nir_intrinsic_memory_modes(intr) & nir_var_image) &&
+             nir_intrinsic_memory_scope(intr) > SCOPE_INVOCATION;
+   if (!is_image_load(order->first))
+      return false;
+   /* The load is over before this atomic, which is before those behind it. */
+   if (is_image_atomic(intr))
+      return !again && depends_on(intr, order->first) &&
+             same_image(order->first, intr);
+   /* fence_image() puts a fence after the store. */
+   return (intr->intrinsic == nir_intrinsic_image_deref_fence_kk ||
+           (intr->intrinsic == nir_intrinsic_image_deref_store &&
+            !(nir_intrinsic_access(intr) & ACCESS_NON_READABLE))) &&
+          same_image(order->first, intr);
+}
+
+/* Whether next, which can run after first, needs a fence before it. A load
+ * that a later access depends on is over before it. */
+static bool
+needs_fence(struct load_order *order, nir_intrinsic_instr *next, bool again)
+{
+   nir_intrinsic_instr *first = order->first;
+   if (!is_image_load(first))
+      return is_image_load(next) && !nir_def_is_unused(&next->def) &&
+             may_be_same_texel(first, next);
+   return is_image_atomic(next) && may_be_same_texel(first, next) &&
+          (again || !depends_on(next, first));
+}
+
+/* Puts the fence that keeps next after first right before it. */
+static void
+fence_before(nir_builder *b, nir_intrinsic_instr *first,
+             nir_intrinsic_instr *next)
+{
+   b->cursor = nir_before_instr(&next->instr);
+   if (!is_image_load(first) || !same_image(first, next)) {
+      nir_barrier(b, .execution_scope = SCOPE_NONE,
+                  .memory_scope = SCOPE_DEVICE,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_ssbo | nir_var_image);
+      return;
+   }
+   const nir_alu_type type =
+      nir_intrinsic_has_atomic_op(next)
+         ? nir_atomic_op_type(nir_intrinsic_atomic_op(next)) |
+              next->src[3].ssa->bit_size
+         : nir_intrinsic_src_type(next);
+   nir_image_deref_fence_kk(b, next->src[0].ssa,
+                            .image_dim = nir_intrinsic_image_dim(next),
+                            .image_array = nir_intrinsic_image_array(next),
+                            .src_type = type);
+}
+
+/* Puts a fence before the accesses first has to be over for, on all ways from
+ * the instruction. */
+static void
+order_from(struct load_order *order, nir_block *block, nir_instr *instr,
+           bool again)
+{
+   nir_intrinsic_instr *first = order->first;
+   for (; instr; instr = nir_instr_next(instr)) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr == first) {
+         /* What follows is the same for an atomic. */
+         if (!is_image_load(first))
+            return;
+         again = true;
+         continue;
+      }
+      if (needs_fence(order, intr, again)) {
+         order->found = true;
+         if (order->fence)
+            fence_before(&order->b, first, intr);
+         return;
+      }
+      if (orders_first(order, intr, again))
+         return;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(block->successors); i++) {
+      nir_block *next = block->successors[i];
+      if (!next || BITSET_TEST(order->seen, next->index * 2 + again))
+         continue;
+      BITSET_SET(order->seen, next->index * 2 + again);
+      order_from(order, next, nir_block_first_instr(next), again);
+   }
+}
+
+/* Puts the fences, or tells whether one is needed. */
+static bool
+order_loads(nir_shader *nir, struct image_accesses *images, bool fence)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   collect_image_accesses(impl, images);
+   const unsigned words = BITSET_WORDS(impl->num_blocks * 2 + 2);
+   struct load_order order = {
+      .b = nir_builder_create(impl),
+      .seen = rzalloc_array(NULL, BITSET_WORD, words),
+      .fence = fence,
+   };
+   struct util_dynarray *const firsts[] = {&images->atomics, &images->loads};
+   for (unsigned i = 0; i < ARRAY_SIZE(firsts); i++) {
+      util_dynarray_foreach(firsts[i], nir_intrinsic_instr *, first) {
+         if (is_image_load(*first) && nir_def_is_unused(&(*first)->def))
+            continue;
+         order.first = *first;
+         memset(order.seen, 0, words * sizeof(BITSET_WORD));
+         order_from(&order, (*first)->instr.block,
+                    nir_instr_next(&(*first)->instr), false);
+      }
+   }
+   ralloc_free(order.seen);
+   nir_progress(fence && order.found, impl, nir_metadata_control_flow);
+   return order.found;
+}
+
+/* Metal does not order a texture's read() after the thread's own atomic or
+ * atomic_store() on the texel, and texture.fence() does not help: only a fence
+ * over both memories at device scope does. Nor does it order an atomic or
+ * atomic_store() after the thread's own read(), which can return the later
+ * value, but there texture.fence() is enough, and nothing is needed if the
+ * later access uses what was read. Vulkan orders all of them by program order.
+ * Run after the passes that order stores, which decide what is an atomic store
+ * and which stores fence_image() fences. */
+bool
+kk_nir_order_loads(nir_shader *nir)
+{
+   struct image_accesses images = {
+      UTIL_DYNARRAY_INIT, UTIL_DYNARRAY_INIT, UTIL_DYNARRAY_INIT};
+   bool progress = order_loads(nir, &images, false);
+   if (progress) {
+      /* Coordinates are compared by their values. */
+      NIR_PASS(_, nir, nir_opt_cse);
+      progress = order_loads(nir, &images, true);
+   }
+
+   /* The loads after an atomic have their fence now. */
+   bool atomic_stores = false;
+   util_dynarray_foreach(&images.atomics, nir_intrinsic_instr *, atomic)
+      atomic_stores |= (*atomic)->intrinsic == nir_intrinsic_image_deref_store;
+   if (progress || atomic_stores) {
+      util_dynarray_foreach(&images.atomics, nir_intrinsic_instr *, atomic)
+         nir_intrinsic_set_access(*atomic, nir_intrinsic_access(*atomic) |
+                                              ACCESS_NON_READABLE);
+   }
+   util_dynarray_fini(&images.atomics);
+   util_dynarray_fini(&images.stores);
+   util_dynarray_fini(&images.loads);
+   return progress || atomic_stores;
+}
+
+static bool
 fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    b->cursor = nir_after_instr(&intr->instr);
 
    /* A store to a write-only image needs a fence only for a later store, see
-    * kk_nir_order_image_stores(). An atomic or atomic store needs one only for
-    * a later load, see kk_nir_order_stores_after_atomics(). */
+    * kk_nir_order_image_stores(). An atomic or atomic store needs none if the
+    * loads after it have their own, see kk_nir_order_loads(). */
    if (nir_intrinsic_has_access(intr) &&
        (nir_intrinsic_access(intr) & ACCESS_NON_READABLE)) {
       return false;

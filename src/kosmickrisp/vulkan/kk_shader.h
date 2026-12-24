@@ -239,6 +239,7 @@ mtl_depth_stencil_state *kk_shader_get_ds_state(struct kk_device *dev,
 bool kk_nir_lower_null_images(nir_shader *nir);
 
 bool kk_nir_order_stores_after_atomics(nir_shader *nir);
+bool kk_nir_order_loads(nir_shader *nir);
 bool kk_nir_order_image_stores(nir_shader *nir, bool fence_in_loops);
 
 bool kk_nir_lower_textures(nir_shader *nir);
