@@ -707,8 +707,10 @@ lower_atomic(nir_builder *b, nir_intrinsic_instr *intrin, uint8_t *locked_out,
          nir_i2b(b, nir_iand_imm(b, intrin->src[2].ssa, 1));
       nir_src_rewrite(&intrin->src[2], nir_imm_int(b, 0));
 
+      /* The one fence_image() put there. */
       nir_instr *next = nir_instr_next(&intrin->instr);
-      if (next && next->type == nir_instr_type_intrinsic &&
+      if (!(nir_intrinsic_access(intrin) & ACCESS_NON_READABLE) && next &&
+          next->type == nir_instr_type_intrinsic &&
           nir_instr_as_intrinsic(next)->intrinsic ==
              nir_intrinsic_bindless_image_fence_kk)
          nir_instr_remove(next);
