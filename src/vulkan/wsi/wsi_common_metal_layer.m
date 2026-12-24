@@ -10,6 +10,7 @@
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #import <Metal/Metal.h>
 #include <objc/runtime.h>
 
@@ -218,6 +219,22 @@ wsi_metal_layer_query_refresh_rate(const CAMetalLayer *metal_layer,
    });
 }
 
+/* Setting a layer's property outside a transaction opens an implicit one, which
+ * a run loop commits. The application's thread may have none, and the open
+ * transaction keeps the layer until the thread ends. */
+static void
+begin_layer_changes(void)
+{
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
+}
+
+static void
+end_layer_changes(void)
+{
+   [CATransaction commit];
+}
+
 VkResult
 wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
    uint32_t width, uint32_t height, uint32_t image_count,
@@ -235,6 +252,8 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
       result = get_color_space_info(color_space, &cg_color_space, &wants_edr);
       if (result != VK_SUCCESS)
          return result;
+
+      begin_layer_changes();
 
       if (metal_layer.device == nil)
          metal_layer.device = metal_layer.preferredDevice;
@@ -258,6 +277,9 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
 
       metal_layer.colorspace = cg_color_space;
       metal_layer.wantsExtendedDynamicRangeContent = wants_edr && vk_format_is_float(format);
+
+      end_layer_changes();
+
       /* Needs release: https://github.com/KhronosGroup/MoltenVK/issues/940 */
       CGColorSpaceRelease(cg_color_space);
    }
@@ -346,7 +368,9 @@ wsi_metal_layer_set_hdr_metadata(const CAMetalLayer *metal_layer,
       CAEDRMetadata* edr_metadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:display_info
                                                                     contentInfo:content_info
                                                              opticalOutputScale:1];
+      begin_layer_changes();
       metal_layer.EDRMetadata = edr_metadata;
+      end_layer_changes();
    }
 }
 
