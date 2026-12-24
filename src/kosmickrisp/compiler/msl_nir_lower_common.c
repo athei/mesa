@@ -210,6 +210,80 @@ is_in_loop(const nir_instr *instr)
 }
 
 static bool
+is_same_scalar(nir_scalar a, nir_scalar b)
+{
+   if (nir_scalar_is_const(a) && nir_scalar_is_const(b))
+      return nir_scalar_as_uint(a) == nir_scalar_as_uint(b);
+   return nir_scalar_equal(a, b);
+}
+
+/* Whether the addresses of two descriptors are known to differ. Both are the
+ * address of a set plus the offset of a binding or of an element of an array.
+ * An index out of the array's bounds, where the clamp makes two equal, does not
+ * count. */
+static bool
+is_other_address(nir_scalar a, nir_scalar b)
+{
+   uint64_t offsets[2] = {0, 0};
+   nir_scalar *const sides[2] = {&a, &b};
+   for (unsigned i = 0; i < 2; i++) {
+      while (nir_scalar_is_alu(*sides[i]) &&
+             nir_scalar_alu_op(*sides[i]) == nir_op_iadd) {
+         const nir_scalar x = nir_scalar_chase_alu_src(*sides[i], 0);
+         const nir_scalar y = nir_scalar_chase_alu_src(*sides[i], 1);
+         if (!nir_scalar_is_const(x) && !nir_scalar_is_const(y))
+            break;
+         offsets[i] += nir_scalar_as_uint(nir_scalar_is_const(x) ? x : y);
+         *sides[i] = nir_scalar_is_const(x) ? y : x;
+      }
+   }
+   const uint64_t apart = (offsets[0] - offsets[1]) &
+                          BITFIELD64_MASK(a.def->bit_size);
+   if (is_same_scalar(a, b))
+      return apart != 0;
+   if (apart != 0)
+      return false;
+   if (nir_scalar_is_const(a) && nir_scalar_is_const(b))
+      return true;
+   if (!nir_scalar_is_alu(a) || !nir_scalar_is_alu(b) ||
+       nir_scalar_alu_op(a) != nir_scalar_alu_op(b))
+      return false;
+
+   const nir_scalar a0 = nir_scalar_chase_alu_src(a, 0);
+   const nir_scalar b0 = nir_scalar_chase_alu_src(b, 0);
+   switch (nir_scalar_alu_op(a)) {
+   case nir_op_u2u64:
+      return a0.def->bit_size == b0.def->bit_size && is_other_address(a0, b0);
+   case nir_op_ishl:
+   case nir_op_imul:
+   case nir_op_umin:
+   case nir_op_iadd: {
+      const nir_scalar a1 = nir_scalar_chase_alu_src(a, 1);
+      const nir_scalar b1 = nir_scalar_chase_alu_src(b, 1);
+      return (is_same_scalar(a1, b1) && is_other_address(a0, b0)) ||
+             (is_same_scalar(a0, b0) && is_other_address(a1, b1));
+   }
+   default:
+      return false;
+   }
+}
+
+/* A sparse load takes its handle from a field of the descriptor that no write
+ * uses, so its address says nothing. */
+static bool
+may_be_same_image(const nir_intrinsic_instr *load,
+                  const nir_intrinsic_instr *write)
+{
+   const nir_intrinsic_instr *x = nir_src_as_intrinsic(load->src[0]);
+   const nir_intrinsic_instr *y = nir_src_as_intrinsic(write->src[0]);
+   return load->intrinsic == nir_intrinsic_bindless_image_sparse_load || !x ||
+          x->intrinsic != nir_intrinsic_load_texture_handle_kk || !y ||
+          y->intrinsic != nir_intrinsic_load_texture_handle_kk ||
+          !is_other_address(nir_get_scalar(x->src[0].ssa, 0),
+                            nir_get_scalar(y->src[0].ssa, 0));
+}
+
+static bool
 is_fence_of(const nir_instr *instr, const nir_def *handle)
 {
    if (!instr || instr->type != nir_instr_type_intrinsic)
@@ -219,13 +293,18 @@ is_fence_of(const nir_instr *instr, const nir_def *handle)
           intrin->src[0].ssa == handle;
 }
 
-/* Whether the load may have to see what is in memory after the other one. */
+/* Whether the load may have to see what is in memory after the other one. A
+ * load that is not coherent only has to see the writes of its own thread. */
 static bool
 orders_load(const nir_intrinsic_instr *load, const nir_intrinsic_instr *other)
 {
-   return (nir_intrinsic_access(load) & ACCESS_COHERENT) &&
-          (other->intrinsic == nir_intrinsic_barrier ||
-           nir_intrinsic_writes_external_memory(other));
+   if (nir_intrinsic_access(load) & ACCESS_COHERENT)
+      return other->intrinsic == nir_intrinsic_barrier ||
+             nir_intrinsic_writes_external_memory(other);
+   return (other->intrinsic == nir_intrinsic_bindless_image_store ||
+           other->intrinsic == nir_intrinsic_bindless_image_atomic ||
+           other->intrinsic == nir_intrinsic_bindless_image_atomic_swap) &&
+          may_be_same_image(load, other);
 }
 
 /* What can run before the load is all that is ahead of it, and all that is in a

@@ -192,10 +192,15 @@ coherent loads that get a fence, and of those that a store, an atomic or a
 barrier of the function can run before. The others stay once per pixel, since
 Metal then does all that follows from the load once too.
 
+Do the same for a load that is not coherent if a store or an atomic of the
+function to the same image, or to one that may be the same, can run before it. It
+returned the old value too.
+
 | Log:
 | 2026-12-22: Workaround implemented
 | 2026-12-24: Fences before coherent texture loads in loops
 | 2026-12-24: Coherent texture loads per sample
+| 2026-12-24: Texture loads behind a write of the same function per sample
 
 KK_WORKAROUND_22
 ----------------
