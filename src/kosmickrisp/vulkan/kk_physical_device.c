@@ -1290,8 +1290,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
 
    /* Not exposed by default: vkd3d-proton treats the device as UMA only when
     * every memory type is HOST_VISIBLE. Some applications expect a type that
-    * is not HOST_VISIBLE, or put every resource into small host-visible
-    * blocks when there is none (idTech). The type is backed by the same
+    * is not HOST_VISIBLE (DOOM Eternal). The type is backed by the same
     * Shared heap as the other, since kk_AllocateMemory does not look at the
     * type index. It comes first because the spec orders a type whose
     * propertyFlags are a strict subset of another's before it.
