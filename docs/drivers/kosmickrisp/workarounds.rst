@@ -270,8 +270,14 @@ and offsets added to a global address without known zero low bits, are left
 alone. An index that is shifted in 64 bits indexes a pointer to arrays of
 ``1 << n`` bytes, ``(device uchar(*)[4])(base) + ulong(x)``.
 
+A load that is checked against the size of its buffer checks the shifted offset
+as well, ``(offset >> 2u) < (size >> 2u)``, in units of up to 16 bytes that
+divide the size of the load. With a check in bytes the shader needs the offset
+in two forms, which costs GPU time in shaders that mostly load from buffers.
+
 | Log:
 | 2026-12-22: Workaround implemented
+| 2026-12-25: Loads checked against the size of their buffer check the shifted offset
 
 KK_WORKAROUND_20
 ----------------
