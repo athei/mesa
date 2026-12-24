@@ -112,7 +112,7 @@ optimize(nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
 
-   msl_optimize_nir(nir);
+   msl_optimize_nir(nir, 0u);
 }
 
 static mesa_shader_stage
