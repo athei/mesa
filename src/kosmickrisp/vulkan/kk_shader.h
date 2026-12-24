@@ -48,8 +48,20 @@ kk_tess_info_merge(struct kk_tess_info a, struct kk_tess_info b)
    return out;
 }
 
+/* Names a shader in the message of a lost device */
+struct kk_shader_name {
+   /* The hash vkd3d-proton gives the D3D shader or, without one, the first 8
+    * bytes of the SPIR-V's BLAKE3, with which MESA_SPIRV_DUMP_PATH names its
+    * files. 0 for a shader of the driver. */
+   uint64_t hash;
+   uint32_t hash_type;
+   uint32_t stage;
+};
+
 struct kk_shader_info {
    mesa_shader_stage stage;
+   struct kk_shader_name name;
+   bool has_loop;
    bool uses_per_draw_data;
    bool has_fs_stats;
    uint8_t atomic64_locked;

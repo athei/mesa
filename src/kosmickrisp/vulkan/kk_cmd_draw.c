@@ -1195,6 +1195,10 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
             device, vs, pass_has_depth, pass_has_stencil);
       if (gfx->depth_stencil_state)
          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+      for (uint32_t i = MESA_SHADER_VERTEX; i <= MESA_SHADER_FRAGMENT; i++) {
+         if (cmd->state.shaders[i])
+            kk_cmd_use_shader(cmd, cmd->state.shaders[i]);
+      }
    }
 
    /* Merge tess info before GS construction since that depends on
