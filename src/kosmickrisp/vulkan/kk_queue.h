@@ -41,6 +41,11 @@ struct kk_queue {
    struct vk_queue vk;
    struct mtl_command_queue *mtl_handle;
 
+   /* A page of a buffer or of a texture with shader write usage was unmapped,
+    * and no page of a buffer was mapped since. Textures without that usage do
+    * not count, their updates are deferred. */
+   bool sparse_unmapped;
+
    /* Resources for command buffer re-recording. These are required for
     * SIMULTANEOUS_USE command buffers where the same command buffer can be
     * submitted multiple times at the same time. Metal's command buffers are a
