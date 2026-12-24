@@ -49,6 +49,36 @@ info on what was updated.
 Workarounds
 ===========
 
+KK_WORKAROUND_25
+----------------
+| macOS version: 27.3.1
+| Metal ticket: Unreported
+| Metal ticket status:
+| CTS test failure:
+| Comments:
+
+``popcount`` and ``clz`` of a 32-bit value count only its low 16 bits when the
+MSL compiler knows that the value is sign-extended from 16 bits or from a bool,
+e.g. ``popcount(int(short(x)))``, ``clz(int(x << 16) >> 16)`` or
+``popcount(a > b ? ~0u : 0u)``. The same happens after such a value was widened
+to 64 bits. Seen on M5, in MSL source and in a metallib, in every math mode.
+``ctz`` and ``reverse_bits`` of the same values are right.
+
+Print ``popcount(reverse_bits(x))`` and ``ctz(reverse_bits(x))`` for all 32-bit
+and 64-bit values. This costs one more operation per count. Values of 8 and 16
+bits keep ``popcount(x)``: they have no bits above the low 16 to lose, and the
+counts of negative ones, of 8-bit values extended to 16 bits and of masks were
+right.
+
+The count of a selection between two constants, like the last example, does not
+reach MSL, because ``nir_opt_constant_folding`` makes it a selection between two
+counts. Without that pass and this workaround it is wrong. Counts of masks from
+a branch, a loop or a nested selection do reach MSL. They were right without the
+workaround, but nothing guarantees that.
+
+| Log:
+| 2026-12-24: Workaround implemented
+
 KK_WORKAROUND_23
 ----------------
 | macOS version: 27.3
