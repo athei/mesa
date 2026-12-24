@@ -289,7 +289,7 @@ main(int argc, char **argv)
 
          msl_preprocess_nir(s);
          msl_preprocess_nir_workarounds(nir, 0);
-         msl_optimize_nir(nir);
+         msl_optimize_nir(nir, 0);
 
          NIR_PASS(_, s, nir_opt_deref);
          NIR_PASS(_, s, nir_lower_vars_to_ssa);

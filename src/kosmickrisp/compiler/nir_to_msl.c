@@ -2828,7 +2828,7 @@ kk_sparse_phi_width(const nir_instr *instr, const void *data)
 }
 
 bool
-msl_optimize_nir(struct nir_shader *nir)
+msl_optimize_nir(struct nir_shader *nir, uint64_t disabled_workarounds)
 {
    bool progress;
    NIR_PASS(_, nir, nir_lower_int64);
@@ -2841,6 +2841,9 @@ msl_optimize_nir(struct nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_undef);
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_cse);
+      /* KK_WORKAROUND_26 */
+      if (!(disabled_workarounds & BITFIELD64_BIT(26)))
+         NIR_PASS(progress, nir, msl_nir_opt_known_branches);
       NIR_PASS(progress, nir, nir_opt_dead_cf);
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_deref);

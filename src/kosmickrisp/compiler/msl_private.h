@@ -107,4 +107,6 @@ void msl_nir_lower_subgroups(nir_shader *nir);
 
 bool msl_nir_lower_nesting(nir_shader *nir);
 
+bool msl_nir_opt_known_branches(nir_shader *nir);
+
 bool msl_nir_lower_algebraic_late(nir_shader *shader);

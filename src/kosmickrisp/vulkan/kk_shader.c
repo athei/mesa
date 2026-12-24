@@ -2024,7 +2024,7 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    }
    NIR_PASS(_, nir, kk_nir_lower_denorm_flush);
 
-   msl_optimize_nir(nir);
+   msl_optimize_nir(nir, pdev->settings.disabled_workarounds);
    bool canonicalized = false;
    NIR_PASS(canonicalized, nir, kk_nir_lower_fcanonicalize);
    if (canonicalized) {
