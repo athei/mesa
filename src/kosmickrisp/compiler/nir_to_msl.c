@@ -1704,9 +1704,21 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
    case nir_intrinsic_barrier: {
       mesa_scope execution_scope = nir_intrinsic_execution_scope(instr);
       nir_variable_mode memory_modes = nir_intrinsic_memory_modes(instr);
+      /* Metal orders accesses after an atomic on a texture only over both
+       * memories and at device scope, those of the same thread included. */
+      const bool orders_image_atomics =
+         ctx->uses_image_atomics && (memory_modes & nir_var_image);
+      if (orders_image_atomics && !(memory_modes & nir_var_mem_global))
+         memory_modes |= nir_var_mem_ssbo;
       if (execution_scope == SCOPE_SUBGROUP) {
          P_IND(ctx, "simdgroup_barrier(");
          memory_modes_to_msl(ctx, memory_modes);
+         if (orders_image_atomics) {
+            P(ctx, ");\n");
+            P_IND(ctx, "atomic_thread_fence(");
+            memory_modes_to_msl(ctx, memory_modes);
+            P(ctx, ", memory_order_seq_cst, thread_scope::thread_scope_device");
+         }
       } else if (execution_scope == SCOPE_WORKGROUP) {
          P_IND(ctx, "threadgroup_barrier(");
          memory_modes_to_msl(ctx, memory_modes);
@@ -1727,7 +1739,11 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
          P(ctx, ", memory_order_seq_cst, ");
          switch (nir_intrinsic_memory_scope(instr)) {
          case SCOPE_SUBGROUP:
-            P(ctx, "thread_scope::thread_scope_simdgroup");
+            if (orders_image_atomics) {
+               P(ctx, "thread_scope::thread_scope_device");
+            } else {
+               P(ctx, "thread_scope::thread_scope_simdgroup");
+            }
             break;
          case SCOPE_WORKGROUP:
             /* TODO_KOSMICKRISP This if case should not be needed but we fail
