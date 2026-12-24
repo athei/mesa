@@ -150,6 +150,11 @@ struct kk_device {
       simple_mtx_t lock;
    } sparse_residency;
 
+   struct {
+      struct kk_bo *bo;
+      mtl_buffer *buffer;
+   } sparse_spare;
+
    /* Set once a buffer or image with sparse aliasing, or a sparse residency
     * image with shader write usage, was created. Accesses through another alias
     * of the same memory, and reads of such an image where it has no memory,

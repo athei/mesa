@@ -538,6 +538,7 @@ kk_queue_bind_buffer(struct kk_queue *queue, struct kk_buffer *buffer,
    mtl_command_queue_update_buffer_mappings(
       queue->mtl_handle, buffer->metal.handle,
       mem ? mem->bo->mtl_handle : NULL, &mapping, 1u);
+   queue->sparse_unmapped = !mapping.map;
 
    if (buffer->residency.pages) {
       struct mtl_buffer_fill fill = {
@@ -577,6 +578,8 @@ kk_queue_map_texture(struct kk_queue *queue, struct util_dynarray *deferred,
 
    mtl_command_queue_update_texture_mappings(queue->mtl_handle, op.texture,
                                              op.heap, &op.mapping, 1u);
+   if (!mapping.map)
+      queue->sparse_unmapped = true;
 }
 
 static struct util_dynarray *
@@ -741,7 +744,7 @@ kk_queue_bind_image(struct kk_queue *queue, struct util_dynarray *deferred,
  * shader write usage is mapped after one that has it and before another
  * texture with shader write usage or a buffer, with no command buffer in
  * between. So buffers come first, then textures with shader write usage, then
- * the others.
+ * the page of KK_WORKAROUND_24, which is a buffer, then the others.
  */
 static void
 kk_queue_bind_sparse(struct kk_queue *queue, struct vk_queue_submit *submit,
@@ -773,6 +776,19 @@ kk_queue_bind_sparse(struct kk_queue *queue, struct vk_queue_submit *submit,
       for (uint32_t j = 0; j < info->bindCount; j++)
          kk_queue_bind_image(queue, &deferred, image, &info->pBinds[j]);
    }
+
+   /* KK_WORKAROUND_24 */
+   struct kk_device *dev = kk_queue_device(queue);
+   if (queue->sparse_unmapped && dev->sparse_spare.buffer) {
+      const struct mtl_sparse_buffer_mapping spare = {
+         .page_count = 1u,
+         .map = true,
+      };
+      mtl_command_queue_update_buffer_mappings(
+         queue->mtl_handle, dev->sparse_spare.buffer,
+         dev->sparse_spare.bo->mtl_handle, &spare, 1u);
+   }
+   queue->sparse_unmapped = false;
 
    util_dynarray_foreach(&deferred, struct kk_texture_mapping, op) {
       mtl_command_queue_update_texture_mappings(queue->mtl_handle, op->texture,
