@@ -391,7 +391,8 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
       }
 
       if (intr->intrinsic != nir_intrinsic_image_deref_samples &&
-          intr->intrinsic != nir_intrinsic_image_deref_levels) {
+          intr->intrinsic != nir_intrinsic_image_deref_levels &&
+          intr->intrinsic != nir_intrinsic_image_deref_fence_kk) {
          nir_def *coord = intr->src[1].ssa;
          nir_def *offset = load_resource_deref_desc(
             b, 1, 32, deref,
