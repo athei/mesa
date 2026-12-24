@@ -954,15 +954,15 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
 
 /* Determine path for cache based on the first defined name as follows:
  *
- *   $MESA_SHADER_CACHE_DIR/mesa_shader_cache*
- *   $XDG_CACHE_HOME/mesa_shader_cache*
- *   $HOME/.cache/mesa_shader_cache*
- *   <pwd.pw_dir>/.cache/mesa_shader_cache*
+ *   $MESA_SHADER_CACHE_DIR/mach9_shader_cache*
+ *   $XDG_CACHE_HOME/mach9_shader_cache*
+ *   $HOME/.cache/mach9_shader_cache*
+ *   <pwd.pw_dir>/.cache/mach9_shader_cache*
  *
- * The directory 'mesa_shader_cache*' is named depending of cache type:
- *  - For DISK_CACHE_MULTI_FILE: mesa_shader_cache
- *  - For DISK_CACHE_SINGLE_FILE: mesa_shader_cache_sf
- *  - For DISK_CACHE_DATABASE: mesa_shader_cache_db
+ * The directory 'mach9_shader_cache*' is named depending of cache type:
+ *  - For DISK_CACHE_MULTI_FILE: mach9_shader_cache
+ *  - For DISK_CACHE_SINGLE_FILE: mach9_shader_cache_sf
+ *  - For DISK_CACHE_DATABASE: mach9_shader_cache_db
  *
  * If the mkdir param is set we create the directory if it doesn't already
  * exist, if it does not exist and the param is false NULL will be returned.

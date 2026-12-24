@@ -43,9 +43,11 @@ extern "C" {
 /* Size of cache keys in bytes. */
 #define CACHE_KEY_SIZE BLAKE3_KEY_LEN
 
-#define CACHE_DIR_NAME "mesa_shader_cache"
-#define CACHE_DIR_NAME_SF "mesa_shader_cache_sf"
-#define CACHE_DIR_NAME_DB "mesa_shader_cache_db"
+/* Not mesa_shader_cache, which another Mesa of the same user has: each would
+ * evict the entries of the other to stay below its size limit. */
+#define CACHE_DIR_NAME "mach9_shader_cache"
+#define CACHE_DIR_NAME_SF "mach9_shader_cache_sf"
+#define CACHE_DIR_NAME_DB "mach9_shader_cache_db"
 
 typedef uint8_t cache_key[CACHE_KEY_SIZE];
 
