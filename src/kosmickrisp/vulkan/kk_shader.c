@@ -986,12 +986,17 @@ lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
 
 static void
 kk_lower_fs(struct kk_device *dev, nir_shader *nir,
-            const struct vk_graphics_pipeline_state *state)
+            const struct vk_graphics_pipeline_state *state,
+            bool may_wait_for_own_write)
 {
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
    nir->info.fs.uses_sample_shading |=
       state->ms && state->ms->sample_shading_enable;
+
+   if (state->ms && state->ms->rasterization_samples > 1 &&
+       !may_wait_for_own_write)
+      NIR_PASS(_, nir, kk_nir_lower_pixel_writes);
 
    bool metal_atoc = kk_pipeline_alpha_to_coverage(state, NULL);
 
@@ -1314,6 +1319,11 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    };
    NIR_PASS(_, nir, nir_opt_access, &access_options);
 
+   const bool may_wait_for_own_write =
+      nir->info.stage == MESA_SHADER_FRAGMENT && state->ms &&
+      state->ms->rasterization_samples > 1 &&
+      kk_nir_may_wait_for_own_write(nir);
+
    /* Massage IO related variables to please Metal */
    if (nir->info.stage == MESA_SHADER_VERTEX) {
       NIR_PASS(_, nir, kk_nir_lower_vs_multiview, state->mv->view_mask);
@@ -1423,7 +1433,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
             : state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
       kk_lower_hw_vs(dev, nir, state, is_point);
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      kk_lower_fs(dev, nir, state);
+      kk_lower_fs(dev, nir, state, may_wait_for_own_write);
    }
 
    /* Before the passes that clone texture instructions, so they handle both
