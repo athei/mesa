@@ -357,6 +357,8 @@ struct kk_cmd_buffer {
       struct util_dynarray done_bufs;
       /* cmd_buf has encoded work */
       bool cmd_buf_used;
+      /* The render encoders of cmd_buf (KK_MAX_CMD_BUF_PASSES) */
+      uint32_t cmd_buf_passes;
       /* Debug groups pushed on cmd_buf itself, outside an encoder */
       uint32_t cmd_buf_debug_depth;
       /* The render encoder is the first work of cmd_buf, so a pre-render
