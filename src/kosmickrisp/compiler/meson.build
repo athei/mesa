@@ -11,6 +11,7 @@ libmsl_compiler_files = files(
     'msl_nir_lower_input_attachments.c',
     'msl_nir_lower_nesting.c',
     'msl_nir_lower_subgroups.c',
+    'msl_nir_opt_known_branches.c',
 )
 
 msl_nir_algebraic_c = custom_target(
@@ -36,3 +37,17 @@ idep_msl_to_nir = declare_dependency(
   link_with : libmsl_compiler,
 )
 
+if with_tests
+  test(
+    'msl_compiler_tests',
+    executable(
+      'msl_compiler_tests',
+      files('tests/opt_known_branches_tests.cpp'),
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : libmsl_compiler,
+    ),
+    suite : ['kosmickrisp'],
+    protocol : 'gtest',
+  )
+endif

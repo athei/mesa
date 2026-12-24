@@ -49,6 +49,48 @@ info on what was updated.
 Workarounds
 ===========
 
+KK_WORKAROUND_26
+----------------
+| macOS version: 27.3.1
+| Metal ticket: FB26117193
+| Metal ticket status: Waiting resolution
+| CTS test crash:
+| Comments:
+
+The compiler service crashes on some compute shaders with a branch that the MSL
+compiler can tell never runs. ``newComputePipelineState`` then fails with
+``XPC_ERROR_CONNECTION_INTERRUPTED``, and the compiles of other threads can fail
+with it. Seen on M5, from MSL source, with shaders that set a state to 0, 1 or 2
+and test for each of the three in nested ifs, with code behind the last else:
+
+.. code-block:: c
+
+   uint state = 0;
+   if (a)
+      state = b ? 2 : 1;
+   bool is0 = state == 0, is1 = state == 1, is2 = state == 2;
+   if (is0) {
+   } else if (is1) {
+   } else if (is2) {
+   } else {
+      /* never runs */
+   }
+
+Most shaders of this form compile. The ones that crash have enough arithmetic
+behind the last else, and the comparisons in front of the first if. Small ones
+crash with fast and relaxed math only, a large one with safe math too. They
+compile when the state also depends on a value the compiler does not know.
+
+NIR keeps such a branch, because no single comparison is constant.
+``msl_nir_opt_known_branches`` collects the constants the compared integer can
+be and drops those that the ifs around the branch rule out. When all that are
+left give the same answer, it makes the condition constant, and
+``nir_opt_dead_cf`` removes the branch. Branches that never run for another
+reason, e.g. the range of a value, stay in the MSL.
+
+| Log:
+| 2026-12-24: Workaround implemented
+
 KK_WORKAROUND_25
 ----------------
 | macOS version: 27.3.1
