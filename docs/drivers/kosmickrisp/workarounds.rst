@@ -181,9 +181,21 @@ Metal has no atomic load for every texture an image can have, so put a
 are left alone. So are those in vertex functions, which Metal aborts after about
 20 ms: a fence in each turn could take a long loop over that.
 
+On a target with more than one sample Metal runs a fragment function that uses
+the sample or writes memory in a loop over the samples of the pixel. It takes a
+read out of that loop, and the fence with it, if the coordinate is the same for
+all samples. The wait above then never ends, and a read behind a lock, a store or
+a barrier returns what was there before the draw.
+
+Add ``sample_id >> 8``, which is always 0, to the first coordinate of the
+coherent loads that get a fence, and of those that a store, an atomic or a
+barrier of the function can run before. The others stay once per pixel, since
+Metal then does all that follows from the load once too.
+
 | Log:
 | 2026-12-22: Workaround implemented
 | 2026-12-24: Fences before coherent texture loads in loops
+| 2026-12-24: Coherent texture loads per sample
 
 KK_WORKAROUND_22
 ----------------
