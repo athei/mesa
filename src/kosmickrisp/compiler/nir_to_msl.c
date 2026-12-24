@@ -2413,9 +2413,16 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
    }
 }
 
-static bool
-has_wide_subgroup_op(nir_block *block)
+enum block_ops {
+   BLOCK_OP_WIDE_SUBGROUP = BITFIELD_BIT(0),
+   BLOCK_OP_WAIT = BITFIELD_BIT(1),
+   BLOCK_OP_STORE = BITFIELD_BIT(2),
+};
+
+static unsigned
+get_block_ops(nir_block *block)
 {
+   unsigned ops = 0;
    nir_foreach_instr(instr, block) {
       if (instr->type != nir_instr_type_intrinsic)
          continue;
@@ -2423,18 +2430,46 @@ has_wide_subgroup_op(nir_block *block)
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) &&
           !nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP))
-         return true;
+         ops |= BLOCK_OP_WIDE_SUBGROUP;
+
+      switch (intr->intrinsic) {
+      case nir_intrinsic_global_atomic:
+      case nir_intrinsic_global_atomic_swap:
+      case nir_intrinsic_shared_atomic:
+      case nir_intrinsic_shared_atomic_swap:
+      case nir_intrinsic_bindless_image_atomic:
+      case nir_intrinsic_bindless_image_atomic_swap:
+         ops |= BLOCK_OP_WAIT | BLOCK_OP_STORE;
+         break;
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_global_bounded:
+      case nir_intrinsic_bindless_image_load:
+      case nir_intrinsic_bindless_image_sparse_load:
+         if (nir_intrinsic_access(intr) & (ACCESS_ATOMIC | ACCESS_COHERENT))
+            ops |= BLOCK_OP_WAIT;
+         break;
+      case nir_intrinsic_load_shared:
+         ops |= BLOCK_OP_WAIT;
+         break;
+      case nir_intrinsic_store_global:
+      case nir_intrinsic_store_shared:
+      case nir_intrinsic_bindless_image_store:
+         ops |= BLOCK_OP_STORE;
+         break;
+      default:
+         break;
+      }
    }
-   return false;
+   return ops;
 }
 
 /* Adds the blocks in work and all that lead to them to seen, up to those it
- * has. Returns whether an added one has a subgroup operation.
+ * has. Returns the block_ops of the added ones.
  */
-static bool
+static unsigned
 add_predecessors(struct util_dynarray *work, struct set *seen)
 {
-   bool subgroup_op = false;
+   unsigned ops = 0;
    while (util_dynarray_num_elements(work, nir_block *)) {
       nir_block *block = util_dynarray_pop(work, nir_block *);
       bool found;
@@ -2442,16 +2477,18 @@ add_predecessors(struct util_dynarray *work, struct set *seen)
       if (found)
          continue;
 
-      subgroup_op |= has_wide_subgroup_op(block);
+      ops |= get_block_ops(block);
       nir_foreach_pred(pred, block)
          util_dynarray_append(work, pred);
    }
-   return subgroup_op;
+   return ops;
 }
 
 /* KK_WORKAROUND_9: a block that does not lead back to the start of the loop
  * is not part of it to Metal. Whether the break comes after a subgroup
- * operation in such a block.
+ * operation in such a block, or after a store that the threads still in the
+ * loop may wait for with an atomic, a coherent load or a load of shared memory,
+ * as for the release of a lock.
  */
 static bool
 break_needs_condition(const struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
@@ -2460,7 +2497,11 @@ break_needs_condition(const struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
       return false;
    if (ctx->shader->info.maximally_reconverges)
       return true;
-   if (!ctx->shader->info.uses_wide_subgroup_intrinsics)
+
+   /* Metal's vertex functions have no SIMD-group functions. */
+   const bool subgroups = ctx->shader->info.uses_wide_subgroup_intrinsics;
+   const bool locks = ctx->shader->info.stage != MESA_SHADER_VERTEX;
+   if (!subgroups && !locks)
       return false;
 
    nir_cf_node *node = jump->instr.block->cf_node.parent;
@@ -2479,14 +2520,17 @@ break_needs_condition(const struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
       if (pred != before)
          util_dynarray_append(&work, pred);
    }
-   add_predecessors(&work, seen);
+   const unsigned loop_ops = get_block_ops(start) |
+                             add_predecessors(&work, seen);
 
    util_dynarray_append(&work, jump->instr.block);
-   bool needed = add_predecessors(&work, seen);
+   const unsigned exit_ops = add_predecessors(&work, seen);
 
    util_dynarray_fini(&work);
    _mesa_set_destroy(seen, NULL);
-   return needed;
+   return (subgroups && (exit_ops & BLOCK_OP_WIDE_SUBGROUP)) ||
+          (locks && (exit_ops & BLOCK_OP_STORE) &&
+           (loop_ops & BLOCK_OP_WAIT));
 }
 
 static void
