@@ -199,9 +199,57 @@ msl_lower_robustness2_images(nir_shader *nir)
 }
 
 static bool
+is_in_loop(const nir_instr *instr)
+{
+   for (const nir_cf_node *node = instr->block->cf_node.parent; node;
+        node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+   }
+   return false;
+}
+
+static bool
+is_fence_of(const nir_instr *instr, const nir_def *handle)
+{
+   if (!instr || instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+   return intrin->intrinsic == nir_intrinsic_bindless_image_fence_kk &&
+          intrin->src[0].ssa == handle;
+}
+
+/* Only a read_write texture has fence(). A texture the shader only reads has
+ * none, so a store to it through another binding stays unseen. Metal aborts a
+ * vertex function that runs for more than about 20 ms, which a fence in each
+ * turn of a long loop can take it over. The stages that run as kernels are
+ * MESA_SHADER_COMPUTE here. */
+static bool
+fence_coherent_image_load(nir_builder *b, nir_intrinsic_instr *intrin)
+{
+   const nir_intrinsic_instr *handle = nir_src_as_intrinsic(intrin->src[0]);
+   const mesa_shader_stage stage = b->shader->info.stage;
+   if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL ||
+       !(nir_intrinsic_access(intrin) & ACCESS_COHERENT) || !handle ||
+       handle->intrinsic != nir_intrinsic_load_texture_handle_kk ||
+       nir_intrinsic_flags(handle) != MSL_ACCESS_READ_WRITE ||
+       !is_in_loop(&intrin->instr) ||
+       is_fence_of(nir_instr_prev(&intrin->instr), intrin->src[0].ssa))
+      return false;
+
+   b->cursor = nir_before_instr(&intrin->instr);
+   nir_bindless_image_fence_kk(b, intrin->src[0].ssa);
+   return true;
+}
+
+static bool
 lower_coherent_access(nir_builder *b, nir_intrinsic_instr *intrin,
                       UNUSED void *data)
 {
+   if (intrin->intrinsic == nir_intrinsic_bindless_image_load ||
+       intrin->intrinsic == nir_intrinsic_bindless_image_sparse_load)
+      return fence_coherent_image_load(b, intrin);
+
    const bool store = intrin->intrinsic == nir_intrinsic_store_global;
    const bool bounded = intrin->intrinsic == nir_intrinsic_load_global_bounded;
    if (!store && !bounded && intrin->intrinsic != nir_intrinsic_load_global)

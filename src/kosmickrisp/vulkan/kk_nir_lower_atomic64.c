@@ -113,12 +113,16 @@ load_value(nir_builder *b, const struct target *t)
 
    if (t->kind == TARGET_IMAGE) {
       const nir_intrinsic_instr *image = t->image;
+      /* The callers fence the load. A coherent one would get another fence in
+       * the loop that takes the lock (KK_WORKAROUND_23).
+       */
       return nir_bindless_image_load(
          b, 1, 64, image->src[0].ssa, image->src[1].ssa, nir_imm_int(b, 0),
          nir_imm_int(b, 0), .image_dim = nir_intrinsic_image_dim(image),
          .image_array = nir_intrinsic_image_array(image),
          .format = nir_intrinsic_format(image),
-         .access = nir_intrinsic_access(image) & ~ACCESS_ATOMIC,
+         .access = nir_intrinsic_access(image) &
+                   ~(ACCESS_ATOMIC | ACCESS_COHERENT),
          .dest_type = nir_type_uint64);
    }
 

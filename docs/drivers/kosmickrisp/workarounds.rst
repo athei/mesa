@@ -65,11 +65,27 @@ work that was there. Such a wait can run into Metal's time limit.
 
 With relaxed atomic loads and stores the same threadgroups saw the stores. Split
 coherent loads and stores of 32-bit values into their components and make them
-atomic. Other sizes and textures are left alone. This does not help threadgroups
-that the GPU does not run while the others wait for them.
+atomic. Other sizes are left alone. This does not help threadgroups that the GPU
+does not run while the others wait for them.
+
+A ``texture.read()`` in a loop has the same problem, on 2D textures and texture
+buffers, with ``memory_coherence_device`` too. A threadgroup that waits for
+another one to store to a texel sees the store after tens of thousands of turns,
+or not before the loop's limit:
+
+.. code-block:: c
+
+   while (t.read(p).x == 0) {}
+
+Metal has no atomic load for every texture an image can have, so put a
+``texture.fence()`` before the coherent loads that are in a loop. Only a
+``read_write`` texture has it, so loads from an image that the shader only reads
+are left alone. So are those in vertex functions, which Metal aborts after about
+20 ms: a fence in each turn could take a long loop over that.
 
 | Log:
 | 2026-12-22: Workaround implemented
+| 2026-12-24: Fences before coherent texture loads in loops
 
 KK_WORKAROUND_22
 ----------------
