@@ -82,6 +82,10 @@ mtl_command_queue_update_texture_mappings(
 
 void
 mtl_command_queue_commit_mapping_barrier(mtl_command_queue *queue,
-                                         mtl_device *device)
+                                         mtl_device *device,
+                                         mtl_buffer *fill_buffer,
+                                         const struct mtl_buffer_fill *fills,
+                                         uint32_t fill_count,
+                                         mtl_commit_options *options)
 {
 }

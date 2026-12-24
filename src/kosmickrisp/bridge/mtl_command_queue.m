@@ -153,7 +153,8 @@ mtl_command_queue_commit_mapping_barrier(mtl_command_queue *queue,
                                          mtl_device *device,
                                          mtl_buffer *fill_buffer,
                                          const struct mtl_buffer_fill *fills,
-                                         uint32_t fill_count)
+                                         uint32_t fill_count,
+                                         mtl_commit_options *options)
 {
    @autoreleasepool {
       id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
@@ -177,12 +178,12 @@ mtl_command_queue_commit_mapping_barrier(mtl_command_queue *queue,
       [enc endEncoding];
       [cmd_buf endCommandBuffer];
 
-      MTL4CommitOptions *options = [[MTL4CommitOptions new] autorelease];
-      [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
+      [opt addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
          [cmd_buf release];
          [allocator release];
       }];
-      [q commit:&cmd_buf count:1 options:options];
+      [q commit:&cmd_buf count:1 options:opt];
    }
 }
 

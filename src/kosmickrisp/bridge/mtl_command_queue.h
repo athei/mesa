@@ -65,7 +65,8 @@ struct mtl_buffer_fill {
 
 void mtl_command_queue_commit_mapping_barrier(
    mtl_command_queue *queue, mtl_device *device, mtl_buffer *fill_buffer,
-   const struct mtl_buffer_fill *fills, uint32_t fill_count);
+   const struct mtl_buffer_fill *fills, uint32_t fill_count,
+   mtl_commit_options *options);
 
 void mtl_command_queue_commit(mtl_command_queue *queue,
                               mtl_command_buffer **command_buffers,
