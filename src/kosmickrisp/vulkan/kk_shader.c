@@ -1995,6 +1995,8 @@ kk_nir_count_fs_invocations(nir_shader *nir)
    }
    nir_pop_if(&b, NULL);
 
+   /* For msl_nir_lower_coherent_access() */
+   nir->info.writes_memory = true;
    nir_progress(true, impl, nir_metadata_none);
 }
 
@@ -2015,7 +2017,8 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
 
    /* KK_WORKAROUND_23 */
    if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(23)))
-      NIR_PASS(_, nir, msl_nir_lower_coherent_access);
+      NIR_PASS(_, nir, msl_nir_lower_coherent_access,
+               state && state->ms && state->ms->rasterization_samples > 1);
 
    if (nir->info.float_controls_execution_mode &
        FLOAT_CONTROLS_DENORM_PRESERVE_FP32) {
