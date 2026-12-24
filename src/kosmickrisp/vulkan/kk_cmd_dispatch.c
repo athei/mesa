@@ -34,8 +34,9 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
    if (desc->root.addr)
       kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
 
-   mtl_compute_set_pipeline_state(
-      encoder, cmd->state.shaders[MESA_SHADER_COMPUTE]->pipeline.cs);
+   const struct kk_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   mtl_compute_set_pipeline_state(encoder, shader->pipeline.cs);
+   kk_cmd_use_shader(cmd, shader);
 }
 
 static void

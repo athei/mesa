@@ -343,8 +343,17 @@ struct kk_render_target {
    uint32_t layer_count;
 };
 
+/* The last shaders with a loop that a command buffer uses, in the order of
+ * their last use. When the command buffer does not end, one of them is the
+ * likely cause. */
+struct kk_loop_shaders {
+   struct kk_shader_name names[16];
+   uint32_t count;
+};
+
 struct kk_cmd_buffer {
    struct vk_command_buffer vk;
+   struct kk_loop_shaders loop_shaders;
 
    struct {
       mtl_command_allocator *allocator;
@@ -596,6 +605,16 @@ enum mtl_stages
 kk_cmd_add_chained_barrier_stages(struct kk_cmd_buffer *cmd,
                                   enum mtl_stages after_stages,
                                   enum mtl_stages before_stages);
+
+void kk_cmd_add_loop_shader(struct kk_cmd_buffer *cmd,
+                            const struct kk_shader *shader);
+
+static inline void
+kk_cmd_use_shader(struct kk_cmd_buffer *cmd, const struct kk_shader *shader)
+{
+   if (unlikely(shader->info.has_loop))
+      kk_cmd_add_loop_shader(cmd, shader);
+}
 
 static void
 kk_cmd_buffer_dirty_all_gfx(struct kk_cmd_buffer *cmd)
