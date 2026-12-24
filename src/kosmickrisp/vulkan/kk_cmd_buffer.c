@@ -317,6 +317,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    cmd->one_time_submit =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+   cmd->loop_shaders.count = 0u;
 
    /* vk_command_buffer_begin will reset the command buffer meaning the
     * allocator may be returned to the pool. Request a new one. */
@@ -349,6 +350,25 @@ kk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    end_recording(cmd, true);
 
    return vk_command_buffer_end(&cmd->vk);
+}
+
+void
+kk_cmd_add_loop_shader(struct kk_cmd_buffer *cmd,
+                       const struct kk_shader *shader)
+{
+   struct kk_loop_shaders *loops = &cmd->loop_shaders;
+   const struct kk_shader_name *name = &shader->info.name;
+   uint32_t i = loops->count;
+
+   while (i > 0u && memcmp(&loops->names[i - 1u], name, sizeof(*name)))
+      i--;
+   if (i == 0u) {
+      /* A new one takes the place of the oldest when the list is full. */
+      i = loops->count < ARRAY_SIZE(loops->names) ? ++loops->count : 1u;
+   }
+   memmove(&loops->names[i - 1u], &loops->names[i],
+           (loops->count - i) * sizeof(*name));
+   loops->names[loops->count - 1u] = *name;
 }
 
 static void

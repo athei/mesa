@@ -68,6 +68,7 @@ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .shared_addr_format = nir_address_format_32bit_offset,
       .min_ssbo_alignment = KK_MIN_SSBO_ALIGNMENT,
       .min_ubo_alignment = KK_MIN_UBO_ALIGNMENT,
+      .store_dxbc_dxil_hashes = true,
    };
 }
 
@@ -1672,11 +1673,30 @@ fs_uses_flat_varying(nir_shader *nir)
    return false;
 }
 
+static bool
+has_loop(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         if (block->cf_node.parent->type == nir_cf_node_loop)
+            return true;
+      }
+   }
+   return false;
+}
+
 static void
 gather_shader_info(struct kk_shader *shader, nir_shader *nir,
                    const struct vk_graphics_pipeline_state *state)
 {
    shader->info.stage = nir->info.stage;
+   shader->info.name.stage = nir->info.stage;
+   shader->info.name.hash_type = nir->info.hash_type;
+   memcpy(&shader->info.name.hash, nir->info.source_blake3,
+          sizeof(shader->info.name.hash));
+   if (nir->info.hash_type == SHADER_INFO_HASH_TYPE_RAW)
+      shader->info.name.hash = util_be64_to_cpu(shader->info.name.hash);
+   shader->info.has_loop = has_loop(nir);
    shader->info.uses_per_draw_data = msl_gather_uses_per_draw_data(nir);
    shader->info.num_cull_distances = nir->info.cull_distance_array_size;
    if (nir->info.stage == MESA_SHADER_VERTEX) {
@@ -3673,8 +3693,10 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    struct kk_shader_info info;
    blob_copy_bytes(blob, &info, sizeof(info));
    /* The stages index msl_data, and the vertex shader is not an additional
-    * one */
+    * one. The name's fields index the texts of a lost device's message. */
    if (blob->overrun || (unsigned)info.stage >= MESA_SHADER_STAGES ||
+       info.name.stage != info.stage ||
+       info.name.hash_type > SHADER_INFO_HASH_TYPE_DXBC ||
        (info.stage == MESA_SHADER_VERTEX &&
         (info.vs.additional_stages_bits >= BITFIELD_BIT(MESA_SHADER_STAGES) ||
          (info.vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_VERTEX)))))

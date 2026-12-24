@@ -22,6 +22,7 @@
 #include "vk_cmd_queue.h"
 #include "vk_common_entrypoints.h"
 
+#include "compiler/shader_info.h"
 #include "util/ralloc.h"
 
 #include <inttypes.h>
@@ -38,6 +39,9 @@ struct kk_commit_data {
    bool sparse_bind;
    uint64_t commit_ns;
    struct kk_queue_waits waits;
+   /* A copy, since the application can record its command buffer again before
+    * the feedback comes */
+   struct kk_loop_shaders loop_shaders;
 };
 
 /* A Metal 4 queue lets a compute dispatch that does not end run on with no
@@ -183,6 +187,7 @@ kk_queue_begin_commit_locked(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
    commit->queue = queue;
    commit->cmd = cmd;
    commit->sparse_bind = false;
+   commit->loop_shaders.count = 0u;
    commit->commit_ns = kk_queue_uptime_ns();
    /* The references to the events move with them. */
    commit->waits = queue->waits;
@@ -237,6 +242,26 @@ kk_queue_describe(struct kk_queue *queue)
    return text;
 }
 
+static void
+kk_commit_append_loop_shaders(char **text, const struct kk_commit_data *commit)
+{
+   static const char *const type[] = {
+      [SHADER_INFO_HASH_TYPE_RAW] = "",
+      [SHADER_INFO_HASH_TYPE_DXIL] = ".dxil",
+      [SHADER_INFO_HASH_TYPE_DXBC] = ".dxbc",
+   };
+
+   ralloc_asprintf_append(text, ", last shaders with loops:");
+   for (uint32_t i = 0u; i < commit->loop_shaders.count; i++) {
+      const struct kk_shader_name *name = &commit->loop_shaders.names[i];
+      ralloc_asprintf_append(text, "%s %s %016" PRIx64 "%s", i ? "," : "",
+                             _mesa_shader_stage_to_abbrev(name->stage),
+                             name->hash, type[name->hash_type]);
+   }
+   if (commit->loop_shaders.count == 0u)
+      ralloc_asprintf_append(text, " none");
+}
+
 /* Says how old a command buffer is and what the queue had to wait for before
  * it. An event below its value holds it back; when each has its value, the
  * drawable, if any, or Metal does, or its work does not end. The caller frees
@@ -251,8 +276,10 @@ kk_queue_describe_commit_locked(struct kk_queue *queue,
       commit->sparse_bind ? "sparse bind " : "",
       (double)(now_ns - commit->commit_ns) / 1e9, queue->work_in_flight);
 
-   if (text != NULL)
+   if (text != NULL) {
       kk_queue_append_waits(&text, &commit->waits);
+      kk_commit_append_loop_shaders(&text, commit);
+   }
    return text;
 }
 
@@ -294,8 +321,9 @@ kk_queue_check_timeout(struct kk_queue *queue)
 VkResult
 kk_device_set_lost(struct kk_device *dev, const char *format, ...)
 {
-   /* Holds KK_QUEUE_MAX_WAITS waits (kk_queue_describe_commit_locked). */
-   char message[2048];
+   /* Holds KK_QUEUE_MAX_WAITS waits and the shaders of kk_loop_shaders
+    * (kk_queue_describe_commit_locked). */
+   char message[3072];
    va_list args;
 
    /* The device is lost already, which a later reason does not change. This
@@ -312,12 +340,19 @@ kk_device_set_lost(struct kk_device *dev, const char *format, ...)
 }
 
 static void
-check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
+check_device_lost(const struct kk_commit_data *commit,
+                  struct mtl_feedback_data *data)
 {
+   struct kk_device *dev = kk_queue_device(commit->queue);
+
    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
-      kk_device_set_lost(
-         dev, "Command queue error: %s, with message \"%s\"",
-         mtl_command_queue_error_to_string(data->error), data->error_message);
+      char *loops = ralloc_strdup(NULL, "");
+      if (loops != NULL)
+         kk_commit_append_loop_shaders(&loops, commit);
+      kk_device_set_lost(dev, "Command queue error: %s, with message \"%s\"%s",
+                         mtl_command_queue_error_to_string(data->error),
+                         data->error_message, loops ? loops : "");
+      ralloc_free(loops);
       memset((uint8_t *)dev->atomic64.bo->cpu + KK_ATOMIC64_LOCK_OFFSET, 0,
              KK_ATOMIC64_ARENA_SIZE - KK_ATOMIC64_LOCK_OFFSET);
    }
@@ -333,7 +368,7 @@ commit_callback(struct mtl_feedback_data *data)
    struct kk_commit_data *commit = (struct kk_commit_data *)data->user_data;
    struct kk_queue *queue = commit->queue;
 
-   check_device_lost(kk_queue_device(queue), data);
+   check_device_lost(commit, data);
 
    mtx_lock(&queue->mutex);
    kk_queue_end_commit_locked(queue, commit);
@@ -347,7 +382,7 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
    struct kk_queue *queue = commit->queue;
    struct kk_device *dev = kk_queue_device(queue);
 
-   check_device_lost(dev, data);
+   check_device_lost(commit, data);
 
    /* Completion callbacks are called from multiple threads, so we need to
     * ensure the access to queue resources is safe. */
@@ -473,6 +508,7 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
       result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto release;
    }
+   commit->loop_shaders = rerecord->loop_shaders;
    queue->commits_in_flight++;
    kk_queue_commit(queue, rerecord_commit_callback, commit);
 
@@ -858,6 +894,8 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
          mtx_lock(&queue->mutex);
          struct kk_commit_data *commit =
             kk_queue_begin_commit_locked(queue, NULL);
+         if (commit != NULL)
+            commit->loop_shaders = cmd_buffer->loop_shaders;
          mtx_unlock(&queue->mutex);
          if (commit == NULL)
             return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
