@@ -593,6 +593,8 @@ cs_start_render(struct kk_cmd_buffer *cmd)
       cmd->metal.cmd_buf, state->render_pass_descriptor);
    cmd->metal.render_cb_fresh = !cmd->metal.cmd_buf_used;
    cmd->metal.render_heap_read = false;
+   cmd->metal.render_viewports = 1u;
+   cmd->metal.render_scissors = 0u;
    cmd->metal.pre_render_heap_B = 0u;
    cmd->metal.cmd_buf_used = true;
    kk_ts_run_end(cmd);
