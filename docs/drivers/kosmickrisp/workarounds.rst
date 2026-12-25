@@ -94,8 +94,8 @@ reason, e.g. the range of a value, stay in the MSL.
 KK_WORKAROUND_25
 ----------------
 | macOS version: 27.3.1
-| Metal ticket: Unreported
-| Metal ticket status:
+| Metal ticket: FB26113658
+| Metal ticket status: Waiting resolution
 | CTS test failure:
 | Comments:
 
@@ -124,8 +124,8 @@ workaround, but nothing guarantees that.
 KK_WORKAROUND_24
 ----------------
 | macOS version: 27.3.1
-| Metal ticket: Unreported
-| Metal ticket status:
+| Metal ticket: FB26119371
+| Metal ticket status: Waiting resolution
 | CTS test failure:
 | Comments:
 
@@ -150,8 +150,8 @@ them.
 KK_WORKAROUND_23
 ----------------
 | macOS version: 27.3
-| Metal ticket: Unreported
-| Metal ticket status:
+| Metal ticket: FB26119374 (reads once for all samples of a pixel)
+| Metal ticket status: Waiting resolution
 | CTS test failure:
 | Comments:
 
@@ -427,8 +427,8 @@ KK_WORKAROUND_6 and KK_WORKAROUND_17 leading to compiler crashes in tests:
 KK_WORKAROUND_9
 ---------------
 | macOS version: 26.4.1, 27.3
-| Metal ticket: Not reported
-| Metal ticket status:
+| Metal ticket: FB26119372 (the release of a lock after the loop)
+| Metal ticket status: Waiting resolution
 | CTS test failure: ``dEQP-VK.reconvergence.maximal.compute.nesting*``
 | Comments:
 
