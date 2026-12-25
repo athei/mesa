@@ -84,6 +84,7 @@ struct kk_device {
 
    mtl_device *mtl_handle;
    mtl_compiler *mtl_compiler_handle;
+   uint32_t gpu_core_count;
 
    /* Dispatch table exposed to the user. Required since we need to record all
     * commands due to Metal limitations */

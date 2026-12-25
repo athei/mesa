@@ -60,9 +60,13 @@ is_made_visible(nir_intrinsic_instr *load)
    return false;
 }
 
-static bool
-is_coherent(nir_intrinsic_instr *load)
+/* Whether it is a load of device memory that sees what others write there. Only
+ * before nir_lower_memory_model(). */
+bool
+kk_nir_is_coherent_load(nir_intrinsic_instr *load)
 {
+   if (!is_load(load))
+      return false;
    enum gl_access_qualifier access = nir_intrinsic_access(load);
    if (is_image_load(load)) {
       const nir_variable *image =
@@ -75,8 +79,8 @@ is_coherent(nir_intrinsic_instr *load)
 static bool
 keep_coherent_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   if (!is_load(intr) || !(nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) ||
-       !is_coherent(intr))
+   if (!kk_nir_is_coherent_load(intr) ||
+       !(nir_intrinsic_access(intr) & ACCESS_CAN_REORDER))
       return false;
    nir_intrinsic_set_access(intr,
                             nir_intrinsic_access(intr) & ~ACCESS_CAN_REORDER);

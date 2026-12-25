@@ -36,6 +36,9 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
                                mtl_function_descriptor *function,
                                uint64_t max_total_threads_per_threadgroup);
 
+uint64_t mtl_compute_pipeline_static_threadgroup_memory(
+   mtl_compute_pipeline_state *pipeline);
+
 /* Render pipeline descriptor */
 mtl_render_pipeline_descriptor *mtl_new_render_pipeline_descriptor(void);
 

@@ -71,6 +71,37 @@ libkk_predicate_indirect_neq_zero(global uint32_t *out, constant uint32_t *in,
    libkk_predicate_draw(out, in, out_stride_el, in_stride_el, draw_id, enabled);
 }
 
+/*
+ * Splits an indirect dispatch into `parts` dispatches of `part_groups` groups,
+ * or of more if that does not cover it. Those not needed have no groups. The
+ * grid becomes a row. One of more than `max_groups` groups is not split.
+ */
+KERNEL(1)
+libkk_split_dispatch(global uint32_t *out, constant uint32_t *in,
+                     uint32_t part_groups, uint32_t parts, uint32_t max_groups)
+{
+   uint32_t x = in[0], y = in[1], z = in[2];
+
+   /* x * y * z can take 96 bits. Up to the maximum all products fit in 64. */
+   uint64_t row = (uint64_t)x * y;
+   bool whole = row > max_groups || row * z > max_groups;
+   uint32_t total = whole ? 0 : (uint32_t)(row * z);
+   uint32_t size = max(part_groups, DIV_ROUND_UP(total, parts));
+
+   for (uint32_t i = 0; i < parts; i++) {
+      uint32_t first = min(i * size, total);
+      out[i * 3 + 0] = min(size, total - first);
+      out[i * 3 + 1] = 1;
+      out[i * 3 + 2] = 1;
+   }
+
+   if (whole) {
+      out[0] = x;
+      out[1] = y;
+      out[2] = z;
+   }
+}
+
 KERNEL(1024)
 libkk_unroll_geometry(
    uint64_t index_buffer, global struct poly_heap *heap,

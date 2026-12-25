@@ -48,6 +48,12 @@ mtl_device_get_registry_id(mtl_device *dev)
    return 0u;
 }
 
+uint32_t
+mtl_device_core_count(mtl_device *dev)
+{
+   return 0u;
+}
+
 bool
 mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count)
 {

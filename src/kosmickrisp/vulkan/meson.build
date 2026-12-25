@@ -110,6 +110,7 @@ kk_files = files(
   'kk_nir_lower_vbo.h',
   'kk_nir_lower_vbo.c',
   'kk_nir_may_wait.c',
+  'kk_nir_takes_from_queue.c',
   'kk_physical_device.h',
   'kk_physical_device.c',
   'kk_query_pool.h',
@@ -118,6 +119,8 @@ kk_files = files(
   'kk_query_table.c',
   'kk_queue.h',
   'kk_queue.c',
+  'kk_resident_workgroups.h',
+  'kk_resident_workgroups.c',
   'kk_sampler.h',
   'kk_sampler.c',
   'kk_shader.h',
@@ -230,3 +233,18 @@ kosmickrisp_icd = custom_target(
 )
 
 devenv.append('VK_DRIVER_FILES', kosmickrisp_icd.full_path())
+
+if with_tests
+  test(
+    'kk_tests',
+    executable(
+      'kk_tests',
+      files('kk_resident_workgroups.c', 'tests/resident_workgroups_tests.cpp'),
+      include_directories : [inc_include, inc_src],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_gtest, idep_mesautil],
+    ),
+    suite : ['kosmickrisp'],
+    protocol : 'gtest',
+  )
+endif

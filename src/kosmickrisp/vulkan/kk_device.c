@@ -416,6 +416,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    dev->vk.shader_ops = &kk_device_shader_ops;
    dev->mtl_handle = pdev->mtl_dev_handle;
+   dev->gpu_core_count = mtl_device_core_count(dev->mtl_handle);
    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;
    dev->vk.get_timestamp = kk_get_timestamp;
