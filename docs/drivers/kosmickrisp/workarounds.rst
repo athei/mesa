@@ -71,6 +71,12 @@ discards later. So the attribute stays if the shader or the pipeline can take
 samples away: a discard, a sample mask, alpha to coverage or stippled lines. It
 also stays for a shader with a loop that may wait for its own write.
 
+Where the attribute stays, a store to an R32_UINT or R32_SINT view is an
+``atomic_store()``. The descriptor says if the texture is made for atomics.
+Stores of other formats are still lost. For R32G32_UINT Metal has only a 64-bit
+``atomic_min()`` and ``atomic_max()``. A store of 0 with one and of the value
+with the other is not one write: another thread can see the 0 in between.
+
 KK_WORKAROUND_26
 ----------------
 | macOS version: 27.3.1
