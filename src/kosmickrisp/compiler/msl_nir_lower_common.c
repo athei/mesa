@@ -356,21 +356,26 @@ keep_load_per_sample(nir_builder *b, nir_intrinsic_instr *intrin)
    nir_src_rewrite(&intrin->src[1], nir_vector_insert_imm(b, coord, x, 0));
 }
 
-/* Only a read_write texture has fence(). A texture the shader only reads has
- * none, so a loop does not see a store to it through another binding. Metal
- * aborts a vertex function that runs for more than about 20 ms, which a fence
- * in each turn of a long loop can take it over. The stages that run as kernels
- * are MESA_SHADER_COMPUTE here. */
+/* Metal aborts a vertex function that runs for more than about 20 ms, which a
+ * fence in each turn of a long loop can take it over. The stages that run as
+ * kernels are MESA_SHADER_COMPUTE here. */
+bool
+msl_nir_fences_coherent_load(const nir_shader *nir,
+                             const nir_intrinsic_instr *load)
+{
+   return nir->info.stage != MESA_SHADER_VERTEX &&
+          nir->info.stage != MESA_SHADER_TESS_EVAL && is_in_loop(&load->instr);
+}
+
+/* Only a read_write texture has fence(). */
 static bool
 needs_fence(const nir_shader *nir, const nir_intrinsic_instr *load)
 {
    const nir_intrinsic_instr *handle = nir_src_as_intrinsic(load->src[0]);
-   return nir->info.stage != MESA_SHADER_VERTEX &&
-          nir->info.stage != MESA_SHADER_TESS_EVAL &&
-          (nir_intrinsic_access(load) & ACCESS_COHERENT) && handle &&
+   return (nir_intrinsic_access(load) & ACCESS_COHERENT) && handle &&
           handle->intrinsic == nir_intrinsic_load_texture_handle_kk &&
           nir_intrinsic_flags(handle) == MSL_ACCESS_READ_WRITE &&
-          is_in_loop(&load->instr);
+          msl_nir_fences_coherent_load(nir, load);
 }
 
 /* A load that nothing orders stays out of the loop over the samples: Metal does

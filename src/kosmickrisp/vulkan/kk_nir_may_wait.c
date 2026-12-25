@@ -161,8 +161,9 @@ has_fixed_place(const nir_intrinsic_instr *intr, const nir_loop *loop)
  * sees what it writes through another one of the same memory. In the Vulkan
  * memory model a load is only marked as coherent later, by
  * nir_lower_memory_model(), so any barrier for such memory counts. For an
- * image only the variable says that it is coherent. ACCESS_CAN_REORDER says
- * nothing here: nir_opt_access() sets it for coherent loads too. */
+ * image only the variable says that it is coherent. ACCESS_CAN_REORDER does
+ * not tell: kk_nir_keep_coherent_loads() leaves it on a load that only a
+ * barrier of the shader makes visible. */
 static bool
 sees_other_descriptors(nir_function_impl *impl, const nir_intrinsic_instr *load)
 {

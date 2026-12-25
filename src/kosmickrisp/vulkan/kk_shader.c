@@ -1332,6 +1332,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
       .is_vulkan = true,
    };
    NIR_PASS(_, nir, nir_opt_access, &access_options);
+   NIR_PASS(_, nir, kk_nir_keep_coherent_loads);
 
    const bool may_wait_for_own_write =
       nir->info.stage == MESA_SHADER_FRAGMENT && state->ms &&

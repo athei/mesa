@@ -237,6 +237,7 @@ kk_nir_lower_descriptors(nir_shader *nir,
 bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
 
 bool kk_nir_lower_poly(struct nir_shader *nir);
+bool kk_nir_keep_coherent_loads(nir_shader *nir);
 bool kk_nir_may_wait_for_own_write(const nir_shader *nir);
 bool kk_nir_lower_pixel_writes(nir_shader *nir);
 bool kk_nir_lower_discarded_writes(nir_shader *nir);
