@@ -120,6 +120,25 @@ has_static_depth_stencil_state(const struct vk_graphics_pipeline_state *state)
       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK));
 }
 
+/* Whether a draw may have a depth, depth bounds or stencil test. */
+static bool
+kk_may_test_depth_stencil(const struct vk_graphics_pipeline_state *state)
+{
+   const struct vk_depth_stencil_state *ds = state->ds;
+   const BITSET_WORD *dynamic = state->dynamic;
+   const bool depth =
+      !ds || ds->depth.test_enable || ds->depth.bounds_test.enable ||
+      BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
+      BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE);
+   const bool stencil =
+      !ds || ds->stencil.test_enable ||
+      BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE);
+
+   return (depth && state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED) ||
+          (stencil &&
+           state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED);
+}
+
 static bool kk_is_possible_both_depth_clip_clamp(
    const struct vk_graphics_pipeline_state *state, bool enabled);
 
@@ -178,6 +197,9 @@ struct kk_fs_key {
    bool has_ms;
    /* Depth clipping and clamping can both be on, the shader clamps then */
    bool depth_clip_clamp;
+   /* See kk_drop_early_tests. Also set where only part of the depth stencil
+    * state is dynamic, and has_ds is not. */
+   bool may_test_depth_stencil;
    bool has_ial;
    uint8_t depth_input_att;
    uint8_t stencil_input_att;
@@ -233,6 +255,7 @@ kk_populate_fs_key(struct kk_fs_key *key,
    key->has_ds = has_static_depth_stencil_state(state);
    key->has_ms = state->ms != NULL;
    key->depth_clip_clamp = kk_is_possible_both_depth_clip_clamp(state, true);
+   key->may_test_depth_stencil = kk_may_test_depth_stencil(state);
 
    /* The attachment maps are lowered into the shader */
    key->has_ial = state->ial != NULL;
@@ -997,12 +1020,40 @@ kk_needs_discard_tracking(const struct kk_physical_device *pdev,
            state->ms->rasterization_samples > 1);
 }
 
+/* KK_WORKAROUND_27 */
+static void
+kk_drop_early_tests(const struct kk_physical_device *pdev, nir_shader *nir,
+                    const struct vk_graphics_pipeline_state *state,
+                    bool may_wait_for_own_write)
+{
+   if ((pdev->settings.disabled_workarounds & BITFIELD64_BIT(27)) ||
+       !nir->info.fs.early_fragment_tests || may_wait_for_own_write ||
+       !state->ms || state->ms->rasterization_samples <= 1 ||
+       kk_may_test_depth_stencil(state) || !kk_nir_writes_texture(nir))
+      return;
+
+   const uint32_t samples = BITFIELD_MASK(state->ms->rasterization_samples);
+   if (nir->info.fs.uses_discard ||
+       (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) ||
+       (state->ms->sample_mask & samples) != samples ||
+       state->ms->alpha_to_coverage_enable ||
+       (state->rs && state->rs->line.stipple.enable))
+      return;
+
+   nir->info.fs.early_fragment_tests = false;
+   nir->info.fs.post_depth_coverage = false;
+}
+
 static void
 kk_lower_fs(struct kk_device *dev, nir_shader *nir,
             const struct vk_graphics_pipeline_state *state,
             bool may_wait_for_own_write)
 {
    struct kk_physical_device *pdev = kk_device_physical(dev);
+
+   /* The shader's depth has no effect with forced early tests */
+   const bool forces_early_tests = nir->info.fs.early_fragment_tests;
+   kk_drop_early_tests(pdev, nir, state, may_wait_for_own_write);
 
    nir->info.fs.uses_sample_shading |=
       state->ms && state->ms->sample_shading_enable;
@@ -1043,7 +1094,7 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, msl_nir_fs_force_output_signedness, rts);
 
    if (state->rp->depth_attachment_format == VK_FORMAT_UNDEFINED ||
-       nir->info.fs.early_fragment_tests) {
+       forces_early_tests) {
       NIR_PASS(_, nir, msl_nir_fs_remove_depth_write);
    }
 

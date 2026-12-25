@@ -240,6 +240,7 @@ bool kk_nir_lower_poly(struct nir_shader *nir);
 bool kk_nir_keep_coherent_loads(nir_shader *nir);
 bool kk_nir_may_wait_for_own_write(const nir_shader *nir);
 bool kk_nir_lower_pixel_writes(nir_shader *nir);
+bool kk_nir_writes_texture(nir_shader *nir);
 bool kk_nir_lower_discarded_writes(nir_shader *nir);
 
 bool kk_shader_has_color_slots(const struct kk_shader *vs,

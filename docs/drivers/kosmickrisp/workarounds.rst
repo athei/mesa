@@ -49,6 +49,28 @@ info on what was updated.
 Workarounds
 ===========
 
+KK_WORKAROUND_27
+----------------
+| macOS version: 27.3.1
+| Metal ticket: Unreported
+| Metal ticket status:
+| CTS test failure: none, no test writes an image with forced early tests at
+  more than one sample
+| Comments:
+
+A fragment function with ``[[early_fragment_tests]]`` loses every
+``texture.write()`` if the render target has more than one sample, of a texture
+buffer as well as of a 2D, 3D or cube texture, with and without a depth test.
+Seen on M5 with 2, 4 and 8 samples. At one sample the writes are there. Texture
+atomics, ``atomic_store()`` and stores through device pointers are not affected.
+
+The attribute is left out if the pipeline has no depth, depth bounds or stencil
+test, as the shader then runs for the same samples without it. An occlusion
+query counts the samples that pass forced early tests, also those the shader
+discards later. So the attribute stays if the shader or the pipeline can take
+samples away: a discard, a sample mask, alpha to coverage or stippled lines. It
+also stays for a shader with a loop that may wait for its own write.
+
 KK_WORKAROUND_26
 ----------------
 | macOS version: 27.3.1
