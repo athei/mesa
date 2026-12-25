@@ -625,6 +625,11 @@ as a non-helper thread, even after ``discard_fragment()`` is called. The
 workaround is to have a variable tracking this state and update it when the
 fragment is discarded. This issue is present in M1 and M2 chips.
 
+With more than one sample it is still present on macOS 27.3.1 with an M5 Max,
+and Metal keeps what a fragment writes to memory after its discard, so the
+workaround stays on there. Not for a shader with a loop that may wait for what
+the fragment itself writes, which could then never end.
+
 | Log:
 | 2025-11-22: Workaround implemented and reported to Apple
 | 2026-06-22: Fixed in macOS 27 Beta (Build 26A5353q)

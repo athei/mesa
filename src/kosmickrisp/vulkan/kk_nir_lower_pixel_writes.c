@@ -5,6 +5,7 @@
 
 #include "kk_shader.h"
 
+#include "util/format/u_format.h"
 #include "nir.h"
 #include "nir_builder.h"
 
@@ -12,31 +13,30 @@ static bool
 is_atomic(const nir_intrinsic_instr *intr)
 {
    return intr->intrinsic == nir_intrinsic_global_atomic ||
-          intr->intrinsic == nir_intrinsic_image_deref_atomic;
+          intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+          intr->intrinsic == nir_intrinsic_bindless_image_atomic;
 }
 
 static bool
 is_atomic_swap(const nir_intrinsic_instr *intr)
 {
    return intr->intrinsic == nir_intrinsic_global_atomic_swap ||
-          intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+          intr->intrinsic == nir_intrinsic_image_deref_atomic_swap ||
+          intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap;
 }
 
 static bool
 is_store(const nir_intrinsic_instr *intr)
 {
    return intr->intrinsic == nir_intrinsic_store_global ||
-          intr->intrinsic == nir_intrinsic_image_deref_store;
+          intr->intrinsic == nir_intrinsic_image_deref_store ||
+          intr->intrinsic == nir_intrinsic_bindless_image_store;
 }
 
 static bool
 is_image(const nir_intrinsic_instr *intr)
 {
-   return intr->intrinsic == nir_intrinsic_image_deref_load ||
-          intr->intrinsic == nir_intrinsic_image_deref_sparse_load ||
-          intr->intrinsic == nir_intrinsic_image_deref_store ||
-          intr->intrinsic == nir_intrinsic_image_deref_atomic ||
-          intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+   return nir_intrinsic_has_image_dim(intr);
 }
 
 /* The source with the value the intrinsic writes. An image has its coordinate
@@ -84,26 +84,30 @@ depends_on_coverage(nir_function_impl *impl)
 static bool
 is_float_image(const nir_intrinsic_instr *intr)
 {
-   return intr->intrinsic == nir_intrinsic_image_deref_atomic &&
-          glsl_get_sampler_result_type(nir_src_as_deref(intr->src[0])->type) ==
-             GLSL_TYPE_FLOAT;
+   if (!is_image(intr))
+      return false;
+   const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   return deref ? glsl_get_sampler_result_type(deref->type) == GLSL_TYPE_FLOAT
+                : util_format_is_float(nir_intrinsic_format(intr));
 }
 
 static bool
-lower_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+is_write(const nir_intrinsic_instr *intr)
 {
-   nir_def *writes = data;
-   if (!is_store(intr) && !is_atomic(intr) && !is_atomic_swap(intr))
-      return false;
+   return is_store(intr) || is_atomic(intr) || is_atomic_swap(intr);
+}
 
-   b->cursor = nir_before_instr(&intr->instr);
-
+/* Lets the intrinsic change the memory only if <writes>. An atomic still
+ * returns what the memory has. */
+static void
+write_only_if(nir_builder *b, nir_intrinsic_instr *intr, nir_def *writes)
+{
    if (is_store(intr) || nir_def_is_unused(&intr->def)) {
       nir_push_if(b, writes);
       nir_instr_remove(&intr->instr);
       nir_builder_instr_insert(b, &intr->instr);
       nir_pop_if(b, NULL);
-      return true;
+      return;
    }
 
    const unsigned data_src = get_data_src(intr);
@@ -120,7 +124,7 @@ lower_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          keep = nir_build_imm(b, 1, bit_size, &neutral);
       }
       nir_src_rewrite(&intr->src[data_src], nir_bcsel(b, writes, value, keep));
-      return true;
+      return;
    }
 
    /* No value to exchange leaves the memory as it is, so read it with an add of
@@ -140,7 +144,93 @@ lower_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
    nir_pop_if(b, NULL);
    nir_def_replace(&intr->def, nir_if_phi(b, nir_instr_def(exchange), held));
+}
+
+static bool
+lower_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (!is_write(intr))
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   write_only_if(b, intr, data);
    return true;
+}
+
+/* The value at the place of the atomic, without an atomic. Metal does not
+ * order a texture's read() after the thread's own atomic without a fence over
+ * both memories, and kk_nir_order_loads() has already run. */
+static nir_def *
+load_atomic_place(nir_builder *b, const nir_intrinsic_instr *intr)
+{
+   const unsigned bit_size = intr->def.bit_size;
+   if (!is_image(intr)) {
+      return nir_build_load_global(b, 1, bit_size, intr->src[0].ssa,
+                                   .align_mul = bit_size / 8,
+                                   .access = ACCESS_COHERENT);
+   }
+
+   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_image | nir_var_mem_ssbo);
+   nir_def *sources[] = {intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+                         nir_imm_int(b, 0)};
+   const nir_intrinsic_op op =
+      intr->intrinsic == nir_intrinsic_image_deref_atomic
+         ? nir_intrinsic_image_deref_load
+         : nir_intrinsic_bindless_image_load;
+   nir_intrinsic_instr *load = nir_intrinsic_instr_create(b->shader, op);
+   for (unsigned i = 0; i < ARRAY_SIZE(sources); i++)
+      load->src[i] = nir_src_for_ssa(sources[i]);
+   load->num_components = 4;
+   nir_def_init(&load->instr, &load->def, 4, bit_size);
+   nir_intrinsic_set_image_dim(load, nir_intrinsic_image_dim(intr));
+   nir_intrinsic_set_image_array(load, nir_intrinsic_image_array(intr));
+   nir_intrinsic_set_format(load, nir_intrinsic_format(intr));
+   nir_intrinsic_set_access(
+      load,
+      (nir_intrinsic_access(intr) & ~ACCESS_NON_READABLE) | ACCESS_COHERENT);
+   nir_intrinsic_set_dest_type(
+      load, (is_float_image(intr) ? nir_type_float : nir_type_uint) | bit_size);
+   nir_builder_instr_insert(b, &load->instr);
+   return nir_channel(b, &load->def, 0);
+}
+
+static bool
+lower_discarded_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (!is_write(intr))
+      return false;
+   const bool returns = !is_store(intr) && !nir_def_is_unused(&intr->def);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
+   nir_instr *write = nir_instr_clone(b->shader, &intr->instr);
+   nir_builder_instr_insert(b, write);
+   if (!returns) {
+      nir_pop_if(b, NULL);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   nir_push_else(b, NULL);
+   nir_def *value = is_atomic_swap(intr) ? intr->src[get_data_src(intr) - 1].ssa
+                                         : load_atomic_place(b, intr);
+   nir_pop_if(b, NULL);
+   nir_def_replace(&intr->def, nir_if_phi(b, nir_instr_def(write), value));
+   return true;
+}
+
+/* Lets a run write memory only until it discards. Vulkan leaves undefined what
+ * an atomic returns after that, and so does nir_lower_helper_writes(). But a
+ * loop that waits for the value then may never end. So a compare-exchange
+ * returns the compared value, as if it took place, and any other atomic what
+ * the memory has. The value comes from a load: Metal drops an atomic of a
+ * thread that has discarded, and returns something else. */
+bool
+kk_nir_lower_discarded_writes(nir_shader *nir)
+{
+   bool progress = nir_shader_intrinsics_pass(nir, lower_discarded_write,
+                                              nir_metadata_none, NULL);
+   NIR_PASS(progress, nir, nir_lower_is_helper_invocation);
+   return progress;
 }
 
 /* Metal runs a fragment function that writes memory once for each covered
