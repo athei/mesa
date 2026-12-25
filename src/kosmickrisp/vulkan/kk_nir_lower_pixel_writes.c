@@ -97,6 +97,26 @@ is_write(const nir_intrinsic_instr *intr)
    return is_store(intr) || is_atomic(intr) || is_atomic_swap(intr);
 }
 
+/* Whether the shader has a texture.write(). A 64-bit atomic on an image is one
+ * under a lock, see kk_nir_lower_atomic64(). */
+bool
+kk_nir_writes_texture(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (is_write(intr) && is_image(intr) &&
+                (is_store(intr) || intr->def.bit_size == 64))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 /* Lets the intrinsic change the memory only if <writes>. An atomic still
  * returns what the memory has. */
 static void
