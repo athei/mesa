@@ -762,6 +762,32 @@ tex_type_name(nir_alu_type ty)
    }
 }
 
+/* Whether a value is used behind the braces of the block that defines it, for
+ * example a value of a loop after the loop.
+ */
+static bool
+def_leaves_scope(nir_def *def)
+{
+   const nir_cf_node *scope = nir_def_block(def)->cf_node.parent;
+
+   nir_foreach_use_including_if(src, def) {
+      const nir_cf_node *node = &nir_src_get_block(src)->cf_node;
+      while (node && node != scope)
+         node = node->parent;
+      if (!node)
+         return true;
+   }
+   return false;
+}
+
+static bool
+is_atomic_swap(const nir_intrinsic_instr *instr)
+{
+   return instr->intrinsic == nir_intrinsic_global_atomic_swap ||
+          instr->intrinsic == nir_intrinsic_shared_atomic_swap ||
+          instr->intrinsic == nir_intrinsic_bindless_image_atomic_swap;
+}
+
 static bool
 instrinsic_needs_dest_type(nir_intrinsic_instr *instr)
 {
@@ -769,9 +795,7 @@ instrinsic_needs_dest_type(nir_intrinsic_instr *instr)
    nir_intrinsic_op op = instr->intrinsic;
    if (op == nir_intrinsic_decl_reg || op == nir_intrinsic_load_reg ||
        /* Atomic swaps have a custom codegen */
-       op == nir_intrinsic_global_atomic_swap ||
-       op == nir_intrinsic_shared_atomic_swap ||
-       op == nir_intrinsic_bindless_image_atomic_swap ||
+       is_atomic_swap(instr) ||
        op == nir_intrinsic_bindless_image_sparse_load)
       return false;
    if ((op == nir_intrinsic_global_atomic ||
@@ -1181,6 +1205,20 @@ atomic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
    P(ctx, ");\n");
 }
 
+/* The result of a swap is declared where the swap is, unless a use is outside
+ * of that scope: predeclare_ssa_values() has declared it then. It does not do
+ * so for all of them because Metal may run the release of a lock after the loop
+ * if the loop writes the result to a variable of an outer scope.
+ */
+static void
+atomic_swap_result_to_msl(struct nir_to_msl_ctx *ctx,
+                          nir_intrinsic_instr *instr, const char *swizzle)
+{
+   if (!def_leaves_scope(&instr->def))
+      P(ctx, "%s ", msl_type_for_def(ctx->types, &instr->def));
+   P(ctx, "t%d = ta%d%s;\n", instr->def.index, instr->def.index, swizzle);
+}
+
 static void
 atomic_swap_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
                    const char *scope, bool shared)
@@ -1203,7 +1241,7 @@ atomic_swap_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
    P(ctx, "&ta%d, ", instr->def.index);
    src_to_msl(ctx, &instr->src[2]);
    P(ctx, ", %s, %s);", mem_order, mem_order);
-   P(ctx, "%s t%d = ta%d;\n", type, instr->def.index, instr->def.index);
+   atomic_swap_result_to_msl(ctx, instr, "");
 }
 
 static void
@@ -2000,7 +2038,8 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       image_coord_swizzle(ctx, instr);
       P(ctx, ", &ta%d, ", instr->def.index);
       src_to_msl(ctx, &instr->src[4]);
-      P(ctx, "); %s t%d = ta%d.x;\n", type, instr->def.index, instr->def.index);
+      P(ctx, "); ");
+      atomic_swap_result_to_msl(ctx, instr, ".x");
       break;
    }
    case nir_intrinsic_bindless_image_fence_kk: {
@@ -2994,7 +3033,8 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
                P_IND(ctx, "uint t%u_c = 0u;\n", intr->def.index);
                continue;
             }
-            if (!instrinsic_needs_dest_type(intr))
+            if (!instrinsic_needs_dest_type(intr) &&
+                !(is_atomic_swap(intr) && def_leaves_scope(&intr->def)))
                continue;
             def = &intr->def;
             break;
