@@ -221,6 +221,16 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
    }
 }
 
+uint64_t
+mtl_compute_pipeline_static_threadgroup_memory(
+   mtl_compute_pipeline_state *pipeline)
+{
+   @autoreleasepool {
+      return ((id<MTLComputePipelineState>)pipeline)
+         .staticThreadgroupMemoryLength;
+   }
+}
+
 /* Render pipeline descriptor */
 mtl_render_pipeline_descriptor *
 mtl_new_render_pipeline_descriptor()

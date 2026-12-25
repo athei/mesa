@@ -49,6 +49,85 @@ info on what was updated.
 Workarounds
 ===========
 
+KK_WORKAROUND_28
+----------------
+| macOS version: 27.3.1
+| Metal ticket: Unreported
+| Metal ticket status:
+| CTS test failure: none, no test has as many workgroups wait for each other
+| Comments:
+
+Workgroups that wait in a loop for others can keep one that has work from
+running, and the dispatch ends with a GPU timeout. Seen on an M5 Max with 40
+cores and shaders whose workgroups take places in a queue in device memory and
+wait until another one has written there, such as the culling of Unreal Engine
+5's Nanite. The longer a turn of the loop, the fewer workgroups it takes. The
+most that finished in 20 of 20 runs, of 4096 in parts:
+
+========================= ======== ======
+Threads of a workgroup    Finished Failed
+========================= ======== ======
+32                        2560
+64                        960      1280
+128                       480      640
+256                       320      640
+64, with 2 KB of memory   960
+64, with 4 KB of memory   640
+64, with 8 KB of memory   480
+64, with 16 KB of memory  240      640
+========================= ======== ======
+
+A direct dispatch of such a shader is split into parts with a barrier between
+them. A part has 256 threads and 32 KB of threadgroup memory for each GPU core,
+and at least one workgroup, so 160 workgroups of 64 threads on 40 cores. A
+dispatch of more than 4096 parts stays whole, which are 655360 workgroups of 64
+threads on 40 cores, and so do indirect, predicated and generated ones. If the
+number of cores is unknown, 8 are assumed.
+
+Other shaders take fewer workgroups than those in the table. Two culling kernels
+of a game, run alone on nodes without children, finished with up to 560
+workgroups of 64 threads. With 640 they took up to 2.6 s or did not finish,
+instead of 0.4 ms. Twelve variants of the shader in the table, which keep 0 to
+224 words alive over the loop, finished with 480 in 10 of 10 runs. With 640,
+those with 48 to 96 words finished in 0 to 2 of 10 runs. With 560, the one with
+64 words finished in 9. Nothing that Metal reports tells such shaders apart:
+``maxTotalThreadsPerThreadgroup`` is 1024 for all of them, and
+``recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:`` returns 0.
+``forwardProgressUsage`` does not help. ``optimizeForPersistentKernel`` cures the
+kernels when there are many nodes, but not when each workgroup has one, where a
+kernel that finished with 640 workgroups no longer did, and it does not cure the
+shader in the table. So the part is at most a third of what finished in every
+run, in all rows and with these shaders.
+
+1440 workgroups of the culling kernels take 0.35 ms of GPU time in 9 parts,
+against 0.18 and 0.29 ms in parts of 480, and 4096 take 0.55 ms in 26 parts.
+
+Not measured: other GPUs, more than 256 threads a workgroup, where one workgroup
+a core is more than 256 threads a core, and many live words together with much
+threadgroup memory.
+
+``kk_nir_takes_from_queue`` finds the shaders. In each loop with a coherent load
+or an atomic whose result is used, the shader has to load from a place that an
+atomic of its own gave it, and it must not read which workgroup it is. A loop
+with a fixed number of turns cannot wait if all loops in it have one too, so
+its accesses count for the loop around it. A loop in which all workgroups of a
+dispatch meet does not load from such a place, and stays whole. A split one
+would never end.
+
+A queue that ends when a counter says that all workgroups are idle is split too,
+as nothing tells that counter from one of the work that is left. It then hangs
+with more workgroups than a part has. Without the split it can run up to the
+number that fits on the GPU at one time, 1920 of 64 threads on 40 cores.
+
+A queue in which a workgroup waits for a place that a later workgroup claims is
+split too and hangs in the same way, for example if those that take the first
+places wait for all others to write.
+
+``MESA_KK_DISABLE_WORKAROUNDS=28`` turns the split off.
+
+| Log:
+| 2026-12-25: Workaround implemented
+
 KK_WORKAROUND_27
 ----------------
 | macOS version: 27.3.1

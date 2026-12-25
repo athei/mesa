@@ -58,6 +58,20 @@ struct kk_shader_name {
    uint32_t stage;
 };
 
+/* What vkd3d-proton ends the names of its files with */
+static inline const char *
+kk_shader_name_suffix(const struct kk_shader_name *name)
+{
+   switch (name->hash_type) {
+   case SHADER_INFO_HASH_TYPE_DXIL:
+      return ".dxil";
+   case SHADER_INFO_HASH_TYPE_DXBC:
+      return ".dxbc";
+   default:
+      return "";
+   }
+}
+
 struct kk_shader_info {
    mesa_shader_stage stage;
    struct kk_shader_name name;
@@ -137,6 +151,8 @@ struct kk_shader_info {
 
       struct {
          struct mtl_size local_size;
+         /* See kk_nir_takes_from_queue() */
+         bool takes_from_queue;
       } cs;
    };
 };
@@ -238,6 +254,8 @@ bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
 
 bool kk_nir_lower_poly(struct nir_shader *nir);
 bool kk_nir_keep_coherent_loads(nir_shader *nir);
+bool kk_nir_is_coherent_load(nir_intrinsic_instr *load);
+bool kk_nir_takes_from_queue(nir_shader *nir);
 bool kk_nir_may_wait_for_own_write(const nir_shader *nir);
 bool kk_nir_lower_pixel_writes(nir_shader *nir);
 bool kk_nir_writes_texture(nir_shader *nir);

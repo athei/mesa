@@ -12,11 +12,17 @@
 #include "kk_descriptor_set_layout.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
+#include "kk_physical_device.h"
+#include "kk_resident_workgroups.h"
 #include "kk_shader.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
+#include "util/log.h"
 #include "vk_common_entrypoints.h"
+
+/* KK_WORKAROUND_28 */
+#define KK_QUEUE_MAX_PARTS 4096u
 
 static void
 kk_flush_compute_state(struct kk_cmd_buffer *cmd)
@@ -80,6 +86,63 @@ kk_stats_dispatch(struct kk_cmd_buffer *cmd, uint64_t groups,
                         local_size.x * local_size.y * local_size.z, counter);
 }
 
+/* KK_WORKAROUND_28. The groups in one part of a dispatch of the shader, 0 if it
+ * starts whole. */
+static uint32_t
+kk_queue_part_size(const struct kk_device *dev, const struct kk_shader *cs)
+{
+   const struct kk_physical_device *pdev = kk_device_physical(dev);
+   if (!cs->info.cs.takes_from_queue ||
+       (pdev->settings.disabled_workarounds & BITFIELD64_BIT(28)))
+      return 0u;
+
+   const struct mtl_size size = cs->info.cs.local_size;
+   const uint32_t groups = kk_resident_workgroups(
+      size.x * size.y * size.z,
+      mtl_compute_pipeline_static_threadgroup_memory(cs->pipeline.cs),
+      dev->gpu_core_count);
+   mesa_logw_once("kk: the groups of CS %016" PRIx64 "%s share a queue, so at "
+                  "most %u of them run at one time",
+                  cs->info.name.hash, kk_shader_name_suffix(&cs->info.name),
+                  groups);
+   return groups;
+}
+
+static void
+kk_dispatch_groups(struct kk_cmd_buffer *cmd, struct mtl_size groups,
+                   const struct kk_shader *cs)
+{
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+   const struct mtl_size size = cs->info.cs.local_size;
+   const uint64_t total = groups.x * groups.y * groups.z;
+   const uint64_t part = kk_queue_part_size(kk_cmd_buffer_device(cmd), cs);
+
+   if (!part || total <= part ||
+       DIV_ROUND_UP(total, part) > KK_QUEUE_MAX_PARTS) {
+      const struct mtl_size grid = {
+         .x = groups.x * size.x,
+         .y = groups.y * size.y,
+         .z = groups.z * size.z,
+      };
+      mtl_dispatch_threads(encoder, grid, size);
+      return;
+   }
+
+   /* The shader does not read which group it is, so the parts can be rows. */
+   for (uint64_t first = 0u; first < total; first += part) {
+      if (first)
+         mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+                                          MTL_STAGE_DISPATCH,
+                                          MTL_VISIBILITY_OPTION_DEVICE);
+      const struct mtl_size grid = {
+         .x = MIN2(part, total - first) * size.x,
+         .y = size.y,
+         .z = size.z,
+      };
+      mtl_dispatch_threads(encoder, grid, size);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
                    uint32_t baseGroupY, uint32_t baseGroupZ,
@@ -125,17 +188,18 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
       mtl_dispatch_threadgroups_with_indirect_buffer(encoder, patched.gpu,
                                                      local_size);
    } else {
-      struct mtl_size grid_size = {
-         .x = groupCountX * local_size.x,
-         .y = groupCountY * local_size.y,
-         .z = groupCountZ * local_size.z,
+      const struct mtl_size groups = {
+         .x = groupCountX,
+         .y = groupCountY,
+         .z = groupCountZ,
       };
 
       cmd->state.stats.pending[KK_STAT_CS_INVOCATIONS] +=
-         (uint64_t)grid_size.x * grid_size.y * grid_size.z;
+         groups.x * groups.y * groups.z * local_size.x * local_size.y *
+         local_size.z;
 
       kk_flush_compute_state(cmd);
-      mtl_dispatch_threads(encoder, grid_size, local_size);
+      kk_dispatch_groups(cmd, groups, cs);
    }
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);

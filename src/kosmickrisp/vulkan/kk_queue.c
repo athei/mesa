@@ -245,18 +245,12 @@ kk_queue_describe(struct kk_queue *queue)
 static void
 kk_commit_append_loop_shaders(char **text, const struct kk_commit_data *commit)
 {
-   static const char *const type[] = {
-      [SHADER_INFO_HASH_TYPE_RAW] = "",
-      [SHADER_INFO_HASH_TYPE_DXIL] = ".dxil",
-      [SHADER_INFO_HASH_TYPE_DXBC] = ".dxbc",
-   };
-
    ralloc_asprintf_append(text, ", last shaders with loops:");
    for (uint32_t i = 0u; i < commit->loop_shaders.count; i++) {
       const struct kk_shader_name *name = &commit->loop_shaders.names[i];
       ralloc_asprintf_append(text, "%s %s %016" PRIx64 "%s", i ? "," : "",
                              _mesa_shader_stage_to_abbrev(name->stage),
-                             name->hash, type[name->hash_type]);
+                             name->hash, kk_shader_name_suffix(name));
    }
    if (commit->loop_shaders.count == 0u)
       ralloc_asprintf_append(text, " none");
