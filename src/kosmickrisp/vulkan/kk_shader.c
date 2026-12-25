@@ -984,6 +984,19 @@ lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
    return true;
 }
 
+/* KK_WORKAROUND_4. Shaders that discard still need it on macOS 27 at more than
+ * one sample. But one that may wait for its own write keeps those after the
+ * discard there, as Metal does. */
+static bool
+kk_needs_discard_tracking(const struct kk_physical_device *pdev,
+                          const struct vk_graphics_pipeline_state *state,
+                          bool uses_discard, bool may_wait_for_own_write)
+{
+   return !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(4)) ||
+          (uses_discard && !may_wait_for_own_write && state->ms &&
+           state->ms->rasterization_samples > 1);
+}
+
 static void
 kk_lower_fs(struct kk_device *dev, nir_shader *nir,
             const struct vk_graphics_pipeline_state *state,
@@ -1095,10 +1108,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
    if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(5)))
       NIR_PASS(_, nir, msl_nir_fake_guard_for_discards);
    /* KK_WORKAROUND_4 */
-   if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(4))) {
-      NIR_PASS(_, nir, nir_lower_helper_writes, true);
-      NIR_PASS(_, nir, nir_lower_is_helper_invocation);
-   }
+   if (kk_needs_discard_tracking(pdev, state, nir->info.fs.uses_discard,
+                                 may_wait_for_own_write))
+      NIR_PASS(_, nir, kk_nir_lower_discarded_writes);
 }
 
 static bool
@@ -1298,7 +1310,9 @@ kk_lower_buffer_io(nir_shader *nir, nir_address_format ssbo_format,
    return progress;
 }
 
-static void
+/* Returns whether the shader may wait for its own write, see
+ * kk_nir_may_wait_for_own_write(). */
+static bool
 kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
              const struct vk_pipeline_robustness_state *rs,
              uint32_t set_layout_count,
@@ -1309,7 +1323,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
    if (nir->info.io_lowered)
-      return;
+      return true;
 
    if (KK_DEBUG(FORCE_ROBUSTNESS))
       rs = &rs_all_supported;
@@ -1474,6 +1488,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
       NIR_PASS(_, nir, kk_nir_lower_null_images);
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   return may_wait_for_own_write;
 }
 
 static const struct vk_shader_ops kk_shader_ops;
@@ -3411,6 +3426,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
     * optimization. */
    const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
+   bool fs_may_wait_for_own_write = false;
    for (uint32_t i = 0u; i < shader_count; ++i) {
       const struct vk_shader_compile_info *info = &infos[i];
       nir_shader *nir = info->nir;
@@ -3422,8 +3438,11 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
          (int)i == xfb_stage;
 
       msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
-      kk_lower_nir(dev, nir, emulated_stage, info->robustness,
-                   info->set_layout_count, info->set_layouts, state, features);
+      const bool may_wait_for_own_write = kk_lower_nir(
+         dev, nir, emulated_stage, info->robustness, info->set_layout_count,
+         info->set_layouts, state, features);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         fs_may_wait_for_own_write = may_wait_for_own_write;
 
       if (nir->info.stage == MESA_SHADER_VERTEX)
          vertex_robustness = info->robustness;
@@ -3521,7 +3540,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
          kk_nir_lower_line_stipple_output(last, slots[0], slots[1]);
          kk_nir_lower_line_stipple_fs(
             fs, slots[0], slots[1],
-            !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(4)));
+            kk_needs_discard_tracking(pdev, state, true,
+                                      fs_may_wait_for_own_write));
       } else {
          mesa_logw("kk: no varyings left for line stipple");
       }

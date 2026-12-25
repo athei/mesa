@@ -229,8 +229,6 @@ kk_nir_lower_line_stipple_fs(nir_shader *nir, unsigned start_slot,
    /* The stores of a demoted fragment must not happen. The guards
     * kk_lower_fs added to them track the demotes the shader had then, so
     * guard them again, which also sees this one. */
-   if (guard_helper_writes && nir->info.writes_memory) {
-      NIR_PASS(_, nir, nir_lower_helper_writes, true);
-      NIR_PASS(_, nir, nir_lower_is_helper_invocation);
-   }
+   if (guard_helper_writes && nir->info.writes_memory)
+      NIR_PASS(_, nir, kk_nir_lower_discarded_writes);
 }
