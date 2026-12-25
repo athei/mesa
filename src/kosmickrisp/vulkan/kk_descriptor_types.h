@@ -47,6 +47,8 @@ struct kk_storage_image_descriptor {
    /* For a storage image: 1 if the texture has Metal atomic usage. */
    uint32_t buffer_size_el;
    uint64_t residency_gpu_resource_id;
+   /* For a storage image: 1 if atomic_store() can store its texels. A texel
+    * buffer has KK_TEXEL_BUFFER_ATOMIC_STORE in buffer_offset_el. */
    uint64_t buffer_rgb32_addr;
 };
 

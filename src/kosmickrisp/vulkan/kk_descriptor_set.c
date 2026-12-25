@@ -13,6 +13,7 @@
 #include "kk_descriptor_set_layout.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
+#include "kk_format.h"
 #include "kk_image.h"
 #include "kk_image_view.h"
 #include "kk_physical_device.h"
@@ -192,6 +193,18 @@ get_storage_image_view_desc(
        * kk_nir_lower_atomic64: shader coordinates are relative to it. */
       desc.buffer_offset_el = view->vk.base_array_layer;
 
+      if (desc.buffer_size_el) {
+         switch (kk_get_va_format(vk_format_to_pipe_format(view->vk.format))
+                    ->mtl_pixel_format) {
+         case MTL_PIXEL_FORMAT_R32_UINT:
+         case MTL_PIXEL_FORMAT_R32_SINT:
+            desc.buffer_rgb32_addr = 1;
+            break;
+         default:
+            break;
+         }
+      }
+
       /* Every 64-bit atomic on such a view runs under the device's lock
        * (kk_nir_lower_atomic64.c), also a umin or umax with an unused
        * result, which runs natively on an image with atomic usage */
@@ -280,6 +293,9 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
       desc.buffer_offset_el =
          view->offset_el |
          (view->residency_view << KK_TEXEL_BUFFER_VIEW_SHIFT);
+      if (view->vk.format == VK_FORMAT_R32_UINT ||
+          view->vk.format == VK_FORMAT_R32_SINT)
+         desc.buffer_offset_el |= KK_TEXEL_BUFFER_ATOMIC_STORE;
       desc.buffer_size_el = view->vk.elements;
       desc.buffer_rgb32_addr = view->rgb32_addr;
    }

@@ -402,6 +402,10 @@ get_texture_access(const nir_shader *nir, const nir_intrinsic_instr *intr,
        ((nir_intrinsic_access(intr) | access) & ACCESS_COHERENT) &&
        msl_nir_fences_coherent_load(nir, intr))
       access &= ~ACCESS_NON_WRITEABLE;
+   /* Metal has atomics on read_write textures only. */
+   if (intr->intrinsic != nir_intrinsic_image_deref_load &&
+       (nir_intrinsic_access(intr) & ACCESS_ATOMIC))
+      access &= ~ACCESS_NON_READABLE;
    return msl_convert_access_flag(access);
 }
 
@@ -1061,6 +1065,91 @@ lower_sparse_texel_buffers(nir_shader *nir,
 }
 
 static bool
+is_integer_store(const nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_image_deref_store &&
+          !(nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+          nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_MS &&
+          nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) !=
+             nir_type_float &&
+          intr->src[3].ssa->bit_size == 32;
+}
+
+/* KK_WORKAROUND_27 */
+static void
+lower_integer_store(nir_builder *b, nir_intrinsic_instr *store,
+                    const struct lower_descriptors_ctx *ctx)
+{
+   b->cursor = nir_before_instr(&store->instr);
+   nir_deref_instr *deref = nir_src_as_deref(store->src[0]);
+
+   nir_def *is_atomic;
+   if (nir_intrinsic_image_dim(store) == GLSL_SAMPLER_DIM_BUF) {
+      nir_def *offset = load_resource_deref_desc(
+         b, 1, 32, deref,
+         offsetof(struct kk_storage_image_descriptor, buffer_offset_el), ctx);
+      is_atomic = nir_test_mask(b, offset, KK_TEXEL_BUFFER_ATOMIC_STORE);
+   } else {
+      is_atomic = nir_i2b(
+         b, load_resource_deref_desc(
+               b, 1, 32, deref,
+               offsetof(struct kk_storage_image_descriptor, buffer_rgb32_addr),
+               ctx));
+   }
+
+   nir_push_if(b, is_atomic);
+   {
+      nir_intrinsic_instr *atomic =
+         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &store->instr));
+      nir_intrinsic_set_access(atomic, nir_intrinsic_access(store) |
+                                          ACCESS_ATOMIC |
+                                          ACCESS_NON_READABLE);
+      nir_builder_instr_insert(b, &atomic->instr);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_instr_remove(&store->instr);
+      nir_builder_instr_insert(b, &store->instr);
+   }
+   nir_pop_if(b, NULL);
+
+   /* The passes that order the accesses took it for a write(), after which
+    * other fences are enough. */
+   if (!(nir_deref_instr_get_variable(deref)->data.access &
+         ACCESS_NON_READABLE))
+      nir_barrier(b, .execution_scope = SCOPE_NONE,
+                  .memory_scope = SCOPE_DEVICE,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_ssbo | nir_var_image);
+}
+
+static bool
+lower_integer_stores(nir_shader *nir, const struct lower_descriptors_ctx *ctx)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray stores = UTIL_DYNARRAY_INIT;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                is_integer_store(nir_instr_as_intrinsic(instr)))
+               util_dynarray_append(&stores, nir_instr_as_intrinsic(instr));
+         }
+      }
+
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&stores, nir_intrinsic_instr *, store)
+         lower_integer_store(&b, *store, ctx);
+
+      const bool lowered =
+         util_dynarray_num_elements(&stores, nir_intrinsic_instr *) > 0;
+      util_dynarray_fini(&stores);
+      progress |= nir_progress(lowered, impl, nir_metadata_none);
+   }
+   return progress;
+}
+
+static bool
 is_texel_buffer_fetch(nir_instr *instr)
 {
    if (instr->type != nir_instr_type_tex)
@@ -1323,7 +1412,7 @@ kk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
-                         bool sparse_residency)
+                         bool sparse_residency, bool atomic_stores)
 {
    struct lower_descriptors_ctx ctx = {
       .clamp_desc_array_bounds =
@@ -1350,6 +1439,7 @@ kk_nir_lower_descriptors(nir_shader *nir,
     */
    bool pass_lower_sparse = lower_sparse_texel_buffers(nir, &ctx);
    bool pass_lower_rgb32 = lower_rgb32_texel_buffers(nir, &ctx);
+   bool pass_lower_stores = atomic_stores && lower_integer_stores(nir, &ctx);
 
    bool pass_lower_descriptors = nir_shader_instructions_pass(
       nir, try_lower_descriptors_instr, nir_metadata_control_flow, &ctx);
@@ -1357,8 +1447,8 @@ kk_nir_lower_descriptors(nir_shader *nir,
    bool pass_lower_ssbo = nir_shader_intrinsics_pass(
       nir, lower_ssbo_descriptor, nir_metadata_control_flow, &ctx);
 
-   return pass_lower_sparse || pass_lower_rgb32 || pass_lower_descriptors ||
-          pass_lower_ssbo;
+   return pass_lower_sparse || pass_lower_rgb32 || pass_lower_stores ||
+          pass_lower_descriptors || pass_lower_ssbo;
 }
 
 static bool

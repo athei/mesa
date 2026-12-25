@@ -1021,15 +1021,26 @@ kk_needs_discard_tracking(const struct kk_physical_device *pdev,
 }
 
 /* KK_WORKAROUND_27 */
+static bool
+kk_loses_early_stores(const struct kk_physical_device *pdev, nir_shader *nir,
+                      const struct vk_graphics_pipeline_state *state,
+                      bool may_wait_for_own_write)
+{
+   return !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(27)) &&
+          nir->info.stage == MESA_SHADER_FRAGMENT &&
+          nir->info.fs.early_fragment_tests && !may_wait_for_own_write &&
+          state->ms && state->ms->rasterization_samples > 1 &&
+          kk_nir_writes_texture(nir);
+}
+
+/* KK_WORKAROUND_27 */
 static void
 kk_drop_early_tests(const struct kk_physical_device *pdev, nir_shader *nir,
                     const struct vk_graphics_pipeline_state *state,
                     bool may_wait_for_own_write)
 {
-   if ((pdev->settings.disabled_workarounds & BITFIELD64_BIT(27)) ||
-       !nir->info.fs.early_fragment_tests || may_wait_for_own_write ||
-       !state->ms || state->ms->rasterization_samples <= 1 ||
-       kk_may_test_depth_stencil(state) || !kk_nir_writes_texture(nir))
+   if (!kk_loses_early_stores(pdev, nir, state, may_wait_for_own_write) ||
+       kk_may_test_depth_stencil(state))
       return;
 
    const uint32_t samples = BITFIELD_MASK(state->ms->rasterization_samples);
@@ -1520,8 +1531,10 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
     * generate a nir_intrinsic_load_blend_const_color_rgba which gets lowered by
     * the lower descriptor pass
     */
+   const bool atomic_stores =
+      kk_loses_early_stores(pdev, nir, state, may_wait_for_own_write);
    NIR_PASS(_, nir, kk_nir_lower_descriptors, rs, set_layout_count,
-            set_layouts, features & KK_FEAT_SPARSE_RESIDENCY);
+            set_layouts, features & KK_FEAT_SPARSE_RESIDENCY, atomic_stores);
 
    /* KK_WORKAROUND_16 - must be called after kk_nir_lower_descriptors(), which
     * lowers all image intrinsics to be bindless */
@@ -2343,7 +2356,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       msl_nir_lower_clip_cull_distance(nir, 0);
       /* Descriptors were lowered with the GS, this lowers the system values
        * the hardware vertex lowering added */
-      NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL,
+      NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL, false,
                false);
    }
 
