@@ -325,7 +325,8 @@ bool kk_nir_lower_compute_lod_queries(nir_shader *nir, bool native_lod_bias);
 #define KK_ATOMIC64_ARENA_SIZE  \
    (KK_ATOMIC64_PARK_OFFSET + 4u * KK_ATOMIC64_PARK_COUNT)
 
-bool kk_nir_lower_atomic64(nir_shader *nir, uint8_t *locked, bool group);
+bool kk_nir_lower_atomic64(nir_shader *nir, uint8_t *locked, bool group,
+                           bool multisampled);
 bool kk_nir_lower_denorm_preserve(nir_shader *nir);
 bool kk_nir_lower_denorm_preserve_ldexp(nir_shader *nir);
 bool kk_nir_lower_denorm_flush(nir_shader *nir);

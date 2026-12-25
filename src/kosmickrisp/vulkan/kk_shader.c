@@ -2037,14 +2037,17 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
                struct msl_compile_data *data, uint8_t *atomic64_locked,
                const bool apply_wa19)
 {
+   const bool multisampled =
+      state && state->ms && state->ms->rasterization_samples > 1;
+
    NIR_PASS(_, nir, kk_nir_lower_poly);
    NIR_PASS(_, nir, kk_nir_lower_atomic64, atomic64_locked,
-            stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_FRAGMENT);
+            stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_FRAGMENT,
+            multisampled);
 
    /* KK_WORKAROUND_23 */
    if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(23)))
-      NIR_PASS(_, nir, msl_nir_lower_coherent_access,
-               state && state->ms && state->ms->rasterization_samples > 1);
+      NIR_PASS(_, nir, msl_nir_lower_coherent_access, multisampled);
 
    if (nir->info.float_controls_execution_mode &
        FLOAT_CONTROLS_DENORM_PRESERVE_FP32) {

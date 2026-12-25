@@ -198,11 +198,21 @@ Do the same for a load that is not coherent if a store or an atomic of the
 function to the same image, or to one that may be the same, can run before it. It
 returned the old value too.
 
+Metal also takes a SIMD-group operation out of that loop if its operand is the
+same for all samples. It then has the threads that do not run for this sample
+too, and ``simd_broadcast_first()`` can return the value of one of those. The
+lock of the 64-bit atomics chose such a thread to take the lock for the
+SIMD-group, which then waited without end. So choose it from a ``simd_or()`` of
+``(1 << thread) + (sample_id >> 8)``. That Metal keeps this one in the loop is
+measured (macOS 27.3.1), not documented: it folded an operand made from the
+sample's coverage. SIMD-group operations of the application are left alone.
+
 | Log:
 | 2026-12-22: Workaround implemented
 | 2026-12-24: Fences before coherent texture loads in loops
 | 2026-12-24: Coherent texture loads per sample
 | 2026-12-24: Texture loads behind a write of the same function per sample
+| 2026-12-25: The lock of 64-bit atomics per sample
 
 KK_WORKAROUND_22
 ----------------
