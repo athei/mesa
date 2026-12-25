@@ -387,6 +387,24 @@ texel_buffer_index(nir_builder *b, nir_deref_instr *deref, nir_def *index,
                        nir_iand_imm(b, offset, KK_TEXEL_BUFFER_OFFSET_MASK));
 }
 
+/* The access of the texture. An image that the shader only reads is read_write
+ * for the coherent loads that need a fence, see KK_WORKAROUND_23. The texture a
+ * sparse load uses can lack shader write usage, so that one gets no fence. */
+static enum msl_tex_access_flag
+get_texture_access(const nir_shader *nir, const nir_intrinsic_instr *intr,
+                   enum gl_access_qualifier access)
+{
+   const bool may_be_writable =
+      intr->intrinsic == nir_intrinsic_image_deref_load ||
+      (intr->intrinsic == nir_intrinsic_image_deref_sparse_load &&
+       nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF);
+   if (may_be_writable &&
+       ((nir_intrinsic_access(intr) | access) & ACCESS_COHERENT) &&
+       msl_nir_fences_coherent_load(nir, intr))
+      access &= ~ACCESS_NON_WRITEABLE;
+   return msl_convert_access_flag(access);
+}
+
 static bool
 lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
                    const struct lower_descriptors_ctx *ctx)
@@ -444,7 +462,7 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
       .image_dim = nir_intrinsic_image_dim(intr),
       .image_array = nir_intrinsic_image_array(intr),
       .access = nir_intrinsic_access(intr) | var->data.access,
-      .flags = msl_convert_access_flag(var->data.access));
+      .flags = get_texture_access(b->shader, intr, var->data.access));
 
    /* What kk_nir_lower_atomic64 needs of the view, in the sample source:
     * whether the texture has Metal atomic usage (bit 0) and the base array
