@@ -10,6 +10,7 @@
 #include "kk_image_layout.h"
 #include "kk_private.h"
 
+#include <IOKit/IOKitLib.h>
 #include <Metal/MTL4Counters.h>
 #include <Metal/MTLCaptureManager.h>
 #include <Metal/MTLDevice.h>
@@ -126,6 +127,36 @@ mtl_device_get_registry_id(mtl_device *dev)
    @autoreleasepool {
       id<MTLDevice> device = (id<MTLDevice>)dev;
       return device.registryID;
+   }
+}
+
+uint32_t
+mtl_device_core_count(mtl_device *dev)
+{
+   @autoreleasepool {
+      id<MTLDevice> device = (id<MTLDevice>)dev;
+      int32_t core_count = 0;
+
+      /* Metal has no query for this, the driver's registry entry does. The
+       * lookup consumes the matching dictionary. */
+      io_service_t entry = IOServiceGetMatchingService(
+         kIOMainPortDefault, IORegistryEntryIDMatching(device.registryID));
+      if (entry == IO_OBJECT_NULL)
+         return 0u;
+
+      CFTypeRef value = IORegistryEntryCreateCFProperty(
+         entry, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+      IOObjectRelease(entry);
+      if (value == NULL)
+         return 0u;
+
+      if (CFGetTypeID(value) != CFNumberGetTypeID() ||
+          !CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type,
+                            &core_count))
+         core_count = 0;
+      CFRelease(value);
+
+      return core_count > 0 ? (uint32_t)core_count : 0u;
    }
 }
 

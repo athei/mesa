@@ -42,6 +42,13 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
    return NULL;
 }
 
+uint64_t
+mtl_compute_pipeline_static_threadgroup_memory(
+   mtl_compute_pipeline_state *pipeline)
+{
+   return 0u;
+}
+
 /* Render pipeline descriptor */
 mtl_render_pipeline_descriptor *
 mtl_new_render_pipeline_descriptor(void)

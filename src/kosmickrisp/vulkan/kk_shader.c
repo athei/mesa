@@ -3495,6 +3495,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
     * optimization. */
    const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
    bool fs_may_wait_for_own_write = false;
+   bool takes_from_queue = false;
    for (uint32_t i = 0u; i < shader_count; ++i) {
       const struct vk_shader_compile_info *info = &infos[i];
       nir_shader *nir = info->nir;
@@ -3506,6 +3507,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
          (int)i == xfb_stage;
 
       msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
+      if (nir->info.stage == MESA_SHADER_COMPUTE)
+         takes_from_queue = kk_nir_takes_from_queue(nir);
       const bool may_wait_for_own_write = kk_lower_nir(
          dev, nir, emulated_stage, info->robustness, info->set_layout_count,
          info->set_layouts, state, features);
@@ -3669,6 +3672,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
     */
    if (shaders[0]->vk.stage == MESA_SHADER_COMPUTE) {
       struct kk_shader *s = shaders[0];
+      s->info.cs.takes_from_queue = takes_from_queue;
       uint32_t local_size_threads = s->info.cs.local_size.x *
                                     s->info.cs.local_size.y *
                                     s->info.cs.local_size.z;
