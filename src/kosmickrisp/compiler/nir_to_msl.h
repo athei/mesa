@@ -82,6 +82,10 @@ bool msl_lower_robustness2_images(nir_shader *s);
 
 /* Makes coherent 32-bit loads and stores of global memory atomic. */
 bool msl_nir_lower_coherent_access(nir_shader *nir, bool multisampled);
+/* Whether it puts a fence before the coherent image load, if the texture is one
+ * that has fence(). */
+bool msl_nir_fences_coherent_load(const nir_shader *nir,
+                                  const nir_intrinsic_instr *load);
 
 bool msl_lower_static_sample_mask(nir_shader *nir, uint32_t sample_mask);
 bool msl_disable_triangle_merge(nir_shader *nir);

@@ -177,9 +177,11 @@ or not before the loop's limit:
 
 Metal has no atomic load for every texture an image can have, so put a
 ``texture.fence()`` before the coherent loads that are in a loop. Only a
-``read_write`` texture has it, so loads from an image that the shader only reads
-are left alone. So are those in vertex functions, which Metal aborts after about
-20 ms: a fence in each turn could take a long loop over that.
+``read_write`` texture has it, so such a load uses one also if the shader only
+reads the image. A sparse load of such an image does not, since its texture can
+lack shader write usage, and gets no fence. Loads in vertex functions are left
+alone. Metal aborts those after about 20 ms, and a fence in each turn could take
+a long loop over that.
 
 On a target with more than one sample Metal runs a fragment function that uses
 the sample or writes memory in a loop over the samples of the pixel. It takes a
