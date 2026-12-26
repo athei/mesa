@@ -1792,7 +1792,10 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
    }
    case nir_intrinsic_barrier: {
       mesa_scope execution_scope = nir_intrinsic_execution_scope(instr);
+      mesa_scope memory_scope = nir_intrinsic_memory_scope(instr);
       nir_variable_mode memory_modes = nir_intrinsic_memory_modes(instr);
+      const bool is_device_scope =
+         memory_scope == SCOPE_QUEUE_FAMILY || memory_scope == SCOPE_DEVICE;
       /* Metal orders accesses after an atomic on a texture only over both
        * memories and at device scope, those of the same thread included. */
       const bool orders_image_atomics =
@@ -1807,14 +1810,19 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
             P_IND(ctx, "atomic_thread_fence(");
             memory_modes_to_msl(ctx, memory_modes);
             P(ctx, ", memory_order_seq_cst, thread_scope::thread_scope_device");
+         } else if (is_device_scope) {
+            P(ctx, ", thread_scope_device");
+         } else if (memory_scope == SCOPE_WORKGROUP) {
+            P(ctx, ", thread_scope_threadgroup");
          }
       } else if (execution_scope == SCOPE_WORKGROUP) {
          P_IND(ctx, "threadgroup_barrier(");
          memory_modes_to_msl(ctx, memory_modes);
          /* At its default scope, the threadgroup, the barrier does not order
-          * an atomic on a texture and a later write to the same texel. Without
-          * such atomics it is enough, and device scope costs time. */
-         if (ctx->uses_image_atomics &&
+          * accesses for the threads of other groups, nor an atomic on a texture
+          * and a later write to the same texel. Without either it is enough,
+          * and device scope costs time. */
+         if ((is_device_scope || ctx->uses_image_atomics) &&
              (memory_modes &
               (nir_var_mem_global | nir_var_mem_ssbo | nir_var_image)))
             P(ctx, ", thread_scope_device");
@@ -1826,7 +1834,7 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
          P_IND(ctx, "atomic_thread_fence(");
          memory_modes_to_msl(ctx, memory_modes);
          P(ctx, ", memory_order_seq_cst, ");
-         switch (nir_intrinsic_memory_scope(instr)) {
+         switch (memory_scope) {
          case SCOPE_SUBGROUP:
             if (orders_image_atomics) {
                P(ctx, "thread_scope::thread_scope_device");
