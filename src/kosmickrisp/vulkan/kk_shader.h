@@ -258,6 +258,8 @@ bool kk_nir_is_coherent_load(nir_intrinsic_instr *load);
 bool kk_nir_takes_from_queue(nir_shader *nir);
 bool kk_nir_may_wait_for_own_write(const nir_shader *nir);
 bool kk_nir_lower_pixel_writes(nir_shader *nir);
+bool kk_nir_lower_sample_subgroups(nir_shader *nir);
+struct nir_def *kk_nir_load_sample_zero(struct nir_builder *b);
 bool kk_nir_writes_texture(nir_shader *nir);
 bool kk_nir_lower_discarded_writes(nir_shader *nir);
 bool kk_nir_prepare_retried_swaps(nir_shader *nir);
