@@ -1055,6 +1055,17 @@ kk_drop_early_tests(const struct kk_physical_device *pdev, nir_shader *nir,
    nir->info.fs.post_depth_coverage = false;
 }
 
+/* The target's samples that the sample mask leaves, if it leaves some out. */
+static uint32_t
+kk_partial_sample_mask(const struct vk_graphics_pipeline_state *state)
+{
+   if (!state->ms || state->ms->rasterization_samples <= 1)
+      return 0;
+   const uint32_t samples = BITFIELD_MASK(state->ms->rasterization_samples);
+   const uint32_t mask = state->ms->sample_mask & samples;
+   return mask == samples ? 0 : mask;
+}
+
 static void
 kk_lower_fs(struct kk_device *dev, nir_shader *nir,
             const struct vk_graphics_pipeline_state *state,
@@ -1086,8 +1097,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
     * nir_lower_blend will always set uses_sample_shading to true if there's any
     * output read. I believe we do not need to lower it always, that is why it
     * goes here but need to double check. */
+   const uint32_t partial_mask = kk_partial_sample_mask(state);
    if (nir->info.fs.uses_sample_shading)
-      NIR_PASS(_, nir, msl_nir_lower_sample_shading);
+      NIR_PASS(_, nir, msl_nir_lower_sample_shading, partial_mask != 0);
 
    if (state->cb)
       kk_lower_fs_blend(nir, state, metal_atoc);
@@ -1141,6 +1153,8 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
          }
       }
       NIR_PASS(_, nir, msl_lower_static_sample_mask, state->ms->sample_mask);
+      if (partial_mask)
+         NIR_PASS(_, nir, msl_nir_lower_masked_centroid, partial_mask);
    }
    /* Check https://github.com/KhronosGroup/Vulkan-Portability/issues/54 for
     * explanation on why we need this. */

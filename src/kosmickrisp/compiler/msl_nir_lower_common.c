@@ -541,6 +541,44 @@ msl_lower_static_sample_mask(nir_shader *nir, uint32_t sample_mask)
 }
 
 static bool
+lower_masked_centroid(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_barycentric_centroid)
+      return false;
+
+   const uint32_t mask = *(const uint32_t *)data;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *covered = nir_iand_imm(b, nir_load_sample_mask_in(b), mask);
+   nir_def *left = nir_bcsel(b, nir_ieq_imm(b, covered, 0),
+                             nir_imm_int(b, mask), covered);
+   nir_def_replace(&intr->def,
+                   nir_load_barycentric_at_sample(
+                      b, intr->def.bit_size, nir_find_lsb(b, left),
+                      .interp_mode = nir_intrinsic_interp_mode(intr)));
+   return true;
+}
+
+/* Metal computes a centroid from the primitive's coverage alone. Direct3D takes
+ * the first covered sample that is in the sample mask, and the first sample of
+ * the mask if none is, as in a helper thread. WARP does not go back to the
+ * center for a pixel that is covered whole. <sample_mask> has some of the
+ * target's samples, not all.
+ *
+ * Run after the passes that change what the shader reads as its coverage: a
+ * shader that runs per sample has the same centroid in each run. */
+bool
+msl_nir_lower_masked_centroid(nir_shader *nir, uint32_t sample_mask)
+{
+   assert(nir->info.stage == MESA_SHADER_FRAGMENT && sample_mask);
+
+   if (!nir_shader_intrinsics_pass(nir, lower_masked_centroid,
+                                   nir_metadata_control_flow, &sample_mask))
+      return false;
+   BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
+   return true;
+}
+
+static bool
 is_color_output(const nir_intrinsic_instr *intr)
 {
    if (intr->intrinsic != nir_intrinsic_store_output)
@@ -784,6 +822,16 @@ msl_nir_fake_guard_for_discards(struct nir_shader *nir)
                                      nir_metadata_control_flow, NULL);
 }
 
+struct lower_sample_shading_state {
+   bool uses_interpolant[NUM_TOTAL_VARYING_SLOTS];
+   /* msl_nir_lower_masked_centroid() will make the centroids interpolants */
+   bool masks_centroid;
+   /* the fragment coordinate at the sample, computed at the top of the shader,
+    * and the load it is computed from */
+   nir_def *frag_coord;
+   nir_def *sample_frag_coord;
+};
+
 /* Returns true if gl_SampleID is required. */
 static bool
 gather_fs_input_interpolant_usage(nir_builder *b, nir_intrinsic_instr *intr,
@@ -792,24 +840,18 @@ gather_fs_input_interpolant_usage(nir_builder *b, nir_intrinsic_instr *intr,
    if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
       return false;
 
-   bool *uses_interpolant = (bool *)data;
+   struct lower_sample_shading_state *state = data;
    struct nir_io_semantics io = nir_intrinsic_io_semantics(intr);
    nir_intrinsic_instr *interpolation = nir_src_as_intrinsic(intr->src[0]);
    bool at_sample =
       interpolation->intrinsic == nir_intrinsic_load_barycentric_at_sample;
-   uses_interpolant[io.location] |=
+   state->uses_interpolant[io.location] |=
       at_sample ||
-      interpolation->intrinsic == nir_intrinsic_load_barycentric_at_offset;
+      interpolation->intrinsic == nir_intrinsic_load_barycentric_at_offset ||
+      (state->masks_centroid &&
+       interpolation->intrinsic == nir_intrinsic_load_barycentric_centroid);
    return at_sample;
 }
-
-struct lower_sample_shading_state {
-   bool uses_interpolant[NUM_TOTAL_VARYING_SLOTS];
-   /* the fragment coordinate at the sample, computed at the top of the shader,
-    * and the load it is computed from */
-   nir_def *frag_coord;
-   nir_def *sample_frag_coord;
-};
 
 /* which components of the fragment coordinate the shader reads */
 static bool
@@ -887,14 +929,14 @@ lower_sample_shading(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 bool
-msl_nir_lower_sample_shading(nir_shader *nir)
+msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid)
 {
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
 
-   struct lower_sample_shading_state state = {};
+   struct lower_sample_shading_state state = {.masks_centroid = masks_centroid};
 
    if (nir_shader_intrinsics_pass(nir, gather_fs_input_interpolant_usage,
-                                  nir_metadata_all, state.uses_interpolant))
+                                  nir_metadata_all, &state))
       BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID);
 
    nir_component_mask_t frag_coord_read = 0;
