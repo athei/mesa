@@ -1080,8 +1080,10 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
    nir->info.fs.uses_sample_shading |=
       state->ms && state->ms->sample_shading_enable;
 
-   if (state->ms && state->ms->rasterization_samples > 1 &&
-       !may_wait_for_own_write)
+   const bool multisampled =
+      state->ms && state->ms->rasterization_samples > 1;
+   const bool retries_swaps = multisampled && kk_nir_prepare_retried_swaps(nir);
+   if (multisampled && !may_wait_for_own_write)
       NIR_PASS(_, nir, kk_nir_lower_pixel_writes);
 
    bool metal_atoc = kk_pipeline_alpha_to_coverage(state, NULL);
@@ -1179,6 +1181,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
       if (!ms_bug_present)
          NIR_PASS(_, nir, msl_disable_triangle_merge);
    }
+
+   if (retries_swaps)
+      NIR_PASS(_, nir, kk_nir_lower_retried_swaps);
 
    /* KK_WORKAROUND_5 */
    if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(5)))
