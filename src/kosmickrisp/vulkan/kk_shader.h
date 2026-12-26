@@ -250,7 +250,8 @@ kk_nir_lower_descriptors(nir_shader *nir,
                          bool sparse_residency, bool atomic_stores);
 
 /* KK_WORKAROUND_18 */
-bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
+bool kk_nir_add_device_barrier_workaround(nir_shader *nir,
+                                          uint32_t gpu_apple_family);
 
 bool kk_nir_lower_poly(struct nir_shader *nir);
 bool kk_nir_keep_coherent_loads(nir_shader *nir);

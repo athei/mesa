@@ -1539,10 +1539,15 @@ kk_barrier_is_device_global(mesa_scope scope, nir_variable_mode mode)
 /* Iterates over the shader to find memory barriers that target device or queue
  * families to add a "conditional" extra barrier with a load as conditional to
  * work around the issues in memory_model for M3+. The iteration is done in a
- * reverse order to iterate once since we break and insert new blocks. */
+ * reverse order to iterate once since we break and insert new blocks.
+ *
+ * From M5 on (Apple family 10) barriers of a workgroup are left out: a
+ * threadgroup_barrier with thread_scope_device orders the memory there, and the
+ * load costs time. M3 and M4 were not tested without it. */
 bool
-kk_nir_add_device_barrier_workaround(nir_shader *nir)
+kk_nir_add_device_barrier_workaround(nir_shader *nir, uint32_t gpu_apple_family)
 {
+   const bool workgroup_barriers = gpu_apple_family < 10;
    bool progress = false;
 
    nir_foreach_function_impl(impl, nir) {
@@ -1561,7 +1566,9 @@ kk_nir_add_device_barrier_workaround(nir_shader *nir)
 
             mesa_scope scope = nir_intrinsic_memory_scope(intrin);
             nir_variable_mode mode = nir_intrinsic_memory_modes(intrin);
-            if (!kk_barrier_is_device_global(scope, mode))
+            if (!kk_barrier_is_device_global(scope, mode) ||
+                (nir_intrinsic_execution_scope(intrin) == SCOPE_WORKGROUP &&
+                 !workgroup_barriers))
                continue;
 
             b.cursor = nir_after_instr(instr);

@@ -424,8 +424,16 @@ Tests fail because they get stale reads after a memory barrier. Potentially caus
 a bug in the MSL compiler or a hardware bug in M3+. Worked around by adding a device load
 post barrier used as a conditional for a duplicated barrier that will never be read.
 
+It stays on in macOS 27, as ``guard_local.image.frag`` cases still failed now and then
+without it on an M5 with macOS 27.2.
+
+From M5 on (Apple family 10) barriers of a workgroup do not get it. Their
+``threadgroup_barrier`` has the device scope, and a message passing test in compute had no
+stale read on M5. M3 and M4 keep it for them, as they were not tested without it.
+
 | Log:
-| 2026-08-26: Workaround implemented. Fixed in macOS 27
+| 2026-08-26: Workaround implemented
+| 2026-12-26: Left out for barriers of a workgroup from M5 on
 
 KK_WORKAROUND_17
 ----------------
