@@ -592,17 +592,38 @@ may_be_same_texel(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
    return false;
 }
 
-static void
-collect_image_stores(nir_function_impl *impl, struct util_dynarray *stores)
+static bool
+is_image_load(const nir_intrinsic_instr *intr)
 {
-   util_dynarray_clear(stores);
+   return intr->intrinsic == nir_intrinsic_image_deref_load ||
+          intr->intrinsic == nir_intrinsic_image_deref_sparse_load;
+}
+
+/* Whether it is a store Metal makes with texture.write(). */
+static bool
+is_image_write(const nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_image_deref_store &&
+          !(nir_intrinsic_access(intr) & ACCESS_ATOMIC);
+}
+
+/* The accesses to images, and the barriers over them. */
+static void
+collect_image_order(nir_function_impl *impl, struct util_dynarray *accesses)
+{
+   util_dynarray_clear(accesses);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic == nir_intrinsic_image_deref_store)
-            util_dynarray_append(stores, intr);
+         if (is_image_load(intr) ||
+             intr->intrinsic == nir_intrinsic_image_deref_store ||
+             intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+             intr->intrinsic == nir_intrinsic_image_deref_atomic_swap ||
+             (intr->intrinsic == nir_intrinsic_barrier &&
+              (nir_intrinsic_memory_modes(intr) & nir_var_image)))
+            util_dynarray_append(accesses, intr);
       }
    }
 }
@@ -631,6 +652,26 @@ same_value(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
 
    nir_loop *loop = outermost_loop(&a->instr, NULL);
    return is_fixed(a->src[0].ssa, loop) && is_fixed(a->src[3].ssa, loop);
+}
+
+/* Whether next can run after the store and needs its value to be there. A
+ * barrier needs that of an image the shader reads: another invocation can be the
+ * one that does. Two elements of an array can be one image, which counts for all
+ * but stores. */
+static bool
+needs_store(nir_intrinsic_instr *store, nir_intrinsic_instr *next)
+{
+   if (!can_follow(&store->instr, &next->instr))
+      return false;
+   if (next->intrinsic == nir_intrinsic_barrier)
+      return !(nir_intrinsic_access(store) & ACCESS_NON_READABLE);
+   if (next->intrinsic == nir_intrinsic_image_deref_store)
+      return may_be_same_texel(store, next) && !same_value(store, next);
+   return (nir_intrinsic_get_var(store, 0) == nir_intrinsic_get_var(next, 0) &&
+           !(nir_compare_derefs(nir_src_as_deref(store->src[0]),
+                                nir_src_as_deref(next->src[0])) &
+             nir_derefs_equal_bit)) ||
+          may_be_same_texel(store, next);
 }
 
 /* Fences the image of a store in the loop where the outermost loop ends. Only
@@ -671,74 +712,85 @@ fence_after_loop(nir_intrinsic_instr *store)
    nir_pop_if(&b, NULL);
 }
 
-/* Metal can keep the first of two stores an invocation makes to a texel unless
- * a texture fence is between them. Vulkan orders them by program order. Only a
- * read_write texture can be fenced, so an image whose store another one can
- * follow is no longer write-only, nor is that store: fence_image() fences it.
- * Images the shader reads are fenced after every store already. Stores of one
- * value through one descriptor need no fence. Run after nir_opt_access and
- * before descriptors are lowered, while stores name their variable, and after
- * push constants are lowered: each store loads the base of its descriptor's
- * index on its own, often from one, and nir_opt_cse() merges only lowered
- * loads. kk_nir_order_stores_after_atomics() orders the stores after an atomic
- * one.
+/* Metal orders a texture.write() with what the invocation does to the texel
+ * later only if a texture fence is between them: a second write() can lose, a
+ * read() can miss the value and an atomic can work on the old one. Vulkan orders
+ * them by program order. fence_image() fences the stores without
+ * ACCESS_NON_READABLE. nir_opt_access() leaves that out for every store to an
+ * image the shader reads, and sets it for every other. So set it here where
+ * nothing that needs the store can follow, and clear it where a store can. Only
+ * a read_write texture can be fenced, so then the image is no longer write-only
+ * either. Stores of one value through one descriptor need no fence, and those to
+ * a coherent or volatile image the shader reads all keep it: another invocation
+ * can wait for the value.
  *
- * A store in a loop that only stores behind the loop can follow is fenced once,
- * where the outermost loop ends. Without fence_in_loops every store in a loop
- * is, and its order with the stores of that loop is not kept. An image the
- * shader reads still has a fence after every store. */
+ * Run after nir_opt_access and before descriptors are lowered, while accesses
+ * name their variable, and after push constants are lowered: each access loads
+ * the base of its descriptor's index on its own, often from one, and
+ * nir_opt_cse() merges only lowered loads. kk_nir_order_stores_after_atomics()
+ * orders the stores after an atomic one.
+ *
+ * A store in a loop that is needed only behind the loop is fenced once, where
+ * the outermost loop ends. Without fence_in_loops that is also so if stores of
+ * that loop need it and the shader does not read the image: the order of these
+ * stores is not kept. */
 bool
 kk_nir_order_image_stores(nir_shader *nir, bool fence_in_loops)
 {
-   struct util_dynarray stores = UTIL_DYNARRAY_INIT;
+   struct util_dynarray accesses = UTIL_DYNARRAY_INIT;
    struct util_dynarray in_loops = UTIL_DYNARRAY_INIT;
-   collect_image_stores(nir_shader_get_entrypoint(nir), &stores);
+   collect_image_order(nir_shader_get_entrypoint(nir), &accesses);
    bool progress = false;
    /* What follows a continue is in the else branch of an if (false), so a way
     * through the turn that never runs would count. */
-   if (util_dynarray_num_elements(&stores, nir_intrinsic_instr *))
+   if (util_dynarray_num_elements(&accesses, nir_intrinsic_instr *))
       NIR_PASS(progress, nir, nir_opt_dead_cf);
-   if (util_dynarray_num_elements(&stores, nir_intrinsic_instr *) > 1)
+   if (util_dynarray_num_elements(&accesses, nir_intrinsic_instr *) > 1)
       NIR_PASS(progress, nir, nir_opt_cse);
 
    /* The passes may have replaced the shader's instructions. */
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   collect_image_stores(impl, &stores);
+   collect_image_order(impl, &accesses);
    nir_metadata_require(impl,
                         nir_metadata_block_index | nir_metadata_instr_index);
-   util_dynarray_foreach(&stores, nir_intrinsic_instr *, first) {
-      if (nir_intrinsic_access(*first) & ACCESS_ATOMIC)
+   util_dynarray_foreach(&accesses, nir_intrinsic_instr *, first) {
+      if (!is_image_write(*first))
          continue;
+      nir_variable *image = nir_intrinsic_get_var(*first, 0);
+      const enum gl_access_qualifier access = nir_intrinsic_access(*first);
+      const bool is_read = !(access & ACCESS_NON_READABLE);
+      if (is_read && ((access | image->data.access) &
+                      (ACCESS_COHERENT | ACCESS_VOLATILE)))
+         continue;
+
       nir_loop *loop = outermost_loop(&(*first)->instr, NULL);
       bool in_loop = false, later = false;
-      util_dynarray_foreach(&stores, nir_intrinsic_instr *, next) {
-         if (!can_follow(&(*first)->instr, &(*next)->instr) ||
-             !may_be_same_texel(*first, *next) || same_value(*first, *next))
+      util_dynarray_foreach(&accesses, nir_intrinsic_instr *, next) {
+         if (!needs_store(*first, *next))
             continue;
          if (loop && outermost_loop(&(*next)->instr, NULL) == loop)
-            in_loop = true;
+            in_loop |= fence_in_loops || is_read || !is_image_write(*next);
          else
             later = true;
       }
-      in_loop &= fence_in_loops;
-      if (!in_loop && !later)
+      if (!is_read && !in_loop && !later)
          continue;
       /* One fence behind the loop is enough if no turn needs one, but it is for
        * one element of an array. */
       const bool after_loop =
-         loop && !in_loop &&
-         (!fence_in_loops || is_fixed((*first)->src[0].ssa, loop));
-      if (after_loop && !(nir_intrinsic_access(*first) & ACCESS_NON_READABLE))
-         continue;
-      nir_intrinsic_get_var(*first, 0)->data.access &= ~ACCESS_NON_READABLE;
+         loop && later && !in_loop &&
+         ((!fence_in_loops && !is_read) ||
+          is_fixed((*first)->src[0].ssa, loop));
+      if (in_loop || later)
+         image->data.access &= ~ACCESS_NON_READABLE;
       if (after_loop)
          util_dynarray_append(&in_loops, *first);
-      else
-         nir_intrinsic_set_access(
-            *first, nir_intrinsic_access(*first) & ~ACCESS_NON_READABLE);
+      nir_intrinsic_set_access(*first, (in_loop || later) && !after_loop
+                                          ? access & ~ACCESS_NON_READABLE
+                                          : access | ACCESS_NON_READABLE);
       progress = true;
    }
-   util_dynarray_fini(&stores);
+   util_dynarray_fini(&accesses);
    nir_progress(progress, impl, nir_metadata_control_flow);
 
    /* Changes the blocks the loops above go by. */
@@ -948,13 +1000,6 @@ kk_nir_order_stores_after_atomics(nir_shader *nir)
    util_dynarray_fini(&images.stores);
    util_dynarray_fini(&images.loads);
    return any;
-}
-
-static bool
-is_image_load(const nir_intrinsic_instr *intr)
-{
-   return intr->intrinsic == nir_intrinsic_image_deref_load ||
-          intr->intrinsic == nir_intrinsic_image_deref_sparse_load;
 }
 
 static bool
