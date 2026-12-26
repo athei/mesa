@@ -380,6 +380,7 @@ infer_types_from_intrinsic(struct hash_table *types, nir_intrinsic_instr *instr)
    case nir_intrinsic_load_subgroup_size:
    case nir_intrinsic_load_sample_id:
    case nir_intrinsic_load_sample_mask:
+   case nir_intrinsic_load_sample_mask_in:
    case nir_intrinsic_load_subgroup_invocation:
    case nir_intrinsic_load_amplification_id_kk:
       set_type(types, &instr->def, TYPE_UINT);
