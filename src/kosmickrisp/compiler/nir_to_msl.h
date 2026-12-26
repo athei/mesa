@@ -88,6 +88,7 @@ bool msl_nir_fences_coherent_load(const nir_shader *nir,
                                   const nir_intrinsic_instr *load);
 
 bool msl_lower_static_sample_mask(nir_shader *nir, uint32_t sample_mask);
+bool msl_nir_lower_masked_centroid(nir_shader *nir, uint32_t sample_mask);
 bool msl_disable_triangle_merge(nir_shader *nir);
 bool msl_ensure_depth_write(nir_shader *nir);
 bool msl_ensure_vertex_position_output(nir_shader *nir);
@@ -95,7 +96,8 @@ bool msl_ensure_vertex_point_size_output(nir_shader *nir);
 bool msl_nir_fs_io_types(nir_shader *nir);
 bool msl_nir_vs_io_types(nir_shader *nir);
 bool msl_nir_fake_guard_for_discards(struct nir_shader *nir);
-bool msl_nir_lower_sample_shading(nir_shader *nir);
+/* <masks_centroid> if msl_nir_lower_masked_centroid() runs later. */
+bool msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid);
 void msl_nir_lower_clip_cull_distance(nir_shader *nir,
                                       unsigned num_cull_distances);
 bool msl_nir_lower_instance_id(nir_shader *nir);
