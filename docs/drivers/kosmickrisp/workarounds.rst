@@ -328,7 +328,11 @@ lock of the 64-bit atomics chose such a thread to take the lock for the
 SIMD-group, which then waited without end. So choose it from a ``simd_or()`` of
 ``(1 << thread) + (sample_id >> 8)``. That Metal keeps this one in the loop is
 measured (macOS 27.3.1), not documented: it folded an operand made from the
-sample's coverage. SIMD-group operations of the application are left alone.
+sample's coverage.
+
+Add the same 0 to the operands of the SIMD-group operations in a fragment shader
+that runs per sample and writes memory, and in the counter of a pipeline
+statistics query. Those of a shader that runs once per pixel are left alone.
 
 | Log:
 | 2026-12-22: Workaround implemented
@@ -336,6 +340,7 @@ sample's coverage. SIMD-group operations of the application are left alone.
 | 2026-12-24: Coherent texture loads per sample
 | 2026-12-24: Texture loads behind a write of the same function per sample
 | 2026-12-25: The lock of 64-bit atomics per sample
+| 2026-12-26: SIMD-group operations of a shader that runs per sample
 
 KK_WORKAROUND_22
 ----------------

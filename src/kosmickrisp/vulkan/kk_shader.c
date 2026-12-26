@@ -1102,6 +1102,11 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
    const uint32_t partial_mask = kk_partial_sample_mask(state);
    if (nir->info.fs.uses_sample_shading)
       NIR_PASS(_, nir, msl_nir_lower_sample_shading, partial_mask != 0);
+   /* KK_WORKAROUND_23 */
+   if (nir->info.fs.uses_sample_shading && multisampled &&
+       nir->info.writes_memory &&
+       !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(23)))
+      NIR_PASS(_, nir, kk_nir_lower_sample_subgroups);
 
    if (state->cb)
       kk_lower_fs_blend(nir, state, metal_atoc);
@@ -2064,8 +2069,10 @@ kk_nir_lower_vertex_id_zero_base(struct nir_shader *nir)
    return progress;
 }
 
+/* Counts a run for each covered sample, since Metal runs a function that writes
+ * memory once for each. */
 static void
-kk_nir_count_fs_invocations(nir_shader *nir)
+kk_nir_count_fs_invocations(nir_shader *nir, bool multisampled)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_shader_gather_info(nir, impl);
@@ -2088,8 +2095,11 @@ kk_nir_count_fs_invocations(nir_shader *nir)
 
    nir_push_if(&b, nir_inot(&b, nir_load_helper_invocation(&b, 1)));
    {
-      nir_def *count = nir_reduce(&b, nir_imm_int(&b, 1),
-                                  .reduction_op = nir_op_iadd);
+      nir_def *run = nir_imm_int(&b, 1);
+      /* See kk_nir_lower_sample_subgroups() */
+      if (multisampled)
+         run = nir_iadd(&b, run, kk_nir_load_sample_zero(&b));
+      nir_def *count = nir_reduce(&b, run, .reduction_op = nir_op_iadd);
       nir_push_if(&b, nir_elect(&b, 1));
       {
          nir_def *old = nir_global_atomic(&b, 32, counter, count,
@@ -2384,7 +2394,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
    if (stage == MESA_SHADER_FRAGMENT &&
        dev->vk.enabled_features.pipelineStatisticsQuery) {
       nir_shader *counted = nir_shader_clone(NULL, nir);
-      kk_nir_count_fs_invocations(counted);
+      kk_nir_count_fs_invocations(
+         counted, state && state->ms && state->ms->rasterization_samples > 1);
       stored &= kk_compile_msl(pdev, counted, stage, state, &shader->fs_stats,
                                &shader->info.atomic64_locked, false);
       shader->info.has_fs_stats = true;

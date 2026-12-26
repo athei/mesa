@@ -106,6 +106,7 @@ kk_files = files(
   'kk_nir_lower_non_seamless_cube.c',
   'kk_nir_lower_null_images.c',
   'kk_nir_lower_pixel_writes.c',
+  'kk_nir_lower_sample_subgroups.c',
   'kk_nir_lower_textures.c',
   'kk_nir_lower_vbo.h',
   'kk_nir_lower_vbo.c',
