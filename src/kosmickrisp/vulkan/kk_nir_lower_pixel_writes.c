@@ -81,6 +81,18 @@ depends_on_coverage(nir_function_impl *impl)
    return false;
 }
 
+/* A sample that fails an early depth test has no run, so take the coverage from
+ * after the test. A function cannot have both masks, so a shader that depends
+ * on the one from before the test keeps that. Run before the passes that read
+ * the coverage themselves. */
+static void
+use_tested_coverage(nir_shader *nir)
+{
+   if (nir->info.fs.early_fragment_tests &&
+       !depends_on_coverage(nir_shader_get_entrypoint(nir)))
+      nir->info.fs.post_depth_coverage = true;
+}
+
 static bool
 is_float_image(const nir_intrinsic_instr *intr)
 {
@@ -270,12 +282,9 @@ kk_nir_lower_pixel_writes(nir_shader *nir)
    if (nir->info.fs.uses_sample_shading || !nir->info.writes_memory)
       return false;
 
-   /* The first covered sample may have failed an early depth test, and then has
-    * no run, so take the mask from after the test. A function cannot have both
-    * masks. If the shader depends on the one from before the test, the pixels
-    * whose first covered sample failed write nothing. */
-   if (nir->info.fs.early_fragment_tests && !depends_on_coverage(impl))
-      nir->info.fs.post_depth_coverage = true;
+   /* With the coverage from before the test, the pixels whose first covered
+    * sample failed write nothing. */
+   use_tested_coverage(nir);
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    nir_def *covered = nir_load_sample_mask_in(&b);
@@ -285,4 +294,116 @@ kk_nir_lower_pixel_writes(nir_shader *nir)
       nir_ieq(&b, first, nir_ishl(&b, nir_imm_int(&b, 1), sample));
    return nir_shader_intrinsics_pass(nir, lower_write, nir_metadata_none,
                                      writes);
+}
+
+static bool
+is_in_loop(const nir_instr *instr)
+{
+   const nir_cf_node *node = &instr->block->cf_node;
+   while (node && node->type != nir_cf_node_loop)
+      node = node->parent;
+   return node;
+}
+
+/* Whether a loop may wait for what the compare-exchange returns. */
+static bool
+is_retried_swap(nir_intrinsic_instr *intr)
+{
+   return is_atomic_swap(intr) && !nir_def_is_unused(&intr->def) &&
+          is_in_loop(&intr->instr);
+}
+
+/* Whether kk_nir_lower_retried_swaps() has to run. Prepares the shader for it,
+ * before the passes that read the coverage themselves. */
+bool
+kk_nir_prepare_retried_swaps(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             is_retried_swap(nir_instr_as_intrinsic(instr))) {
+            use_tested_coverage(nir);
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+struct retried_swaps_state {
+   nir_def *writes;
+   nir_def *zero;
+};
+
+static bool
+lower_retried_swap(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct retried_swaps_state *state = data;
+
+   if ((intr->intrinsic == nir_intrinsic_load_global ||
+        intr->intrinsic == nir_intrinsic_load_global_bounded) &&
+       !(nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE) &&
+       is_in_loop(&intr->instr)) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[0],
+                      nir_iadd(b, intr->src[0].ssa, state->zero));
+      return true;
+   }
+
+   if (!is_retried_swap(intr))
+      return false;
+   nir_variable *failed =
+      nir_local_variable_create(b->impl, glsl_bool_type(), "swap_failed");
+   b->cursor = nir_before_impl(b->impl);
+   nir_store_var(b, failed, nir_imm_true(b), 1);
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *takes_place = nir_load_var(b, failed);
+   nir_store_var(b, failed, nir_inot(b, takes_place), 1);
+   nir_def *compared = intr->src[get_data_src(intr) - 1].ssa;
+   nir_def *returned = nir_bcsel(b, takes_place, compared,
+                                 nir_iadd_imm(b, compared, 1));
+   nir_def *value = nir_bcsel(b, state->writes, &intr->def, returned);
+   nir_def_rewrite_uses_after(&intr->def, value);
+   return true;
+}
+
+/* In the loop over the samples Metal also runs the threads whose pixel is in
+ * the quad but does not cover the sample, for the derivatives. It drops their
+ * atomics, which return 0, and lets them read textures. A loop that repeats a
+ * compare-exchange until it takes place then does not end, and nor does its
+ * SIMD-group. simd_is_helper_thread() is false for such a thread if the pixel
+ * covers another sample. So return the compared value to each thread that does
+ * not cover the sample, as if the exchange took place. A loop can also wait
+ * until the exchange fails, as one that compares and stores the same value to
+ * see a lock released. So return another value every second time. A loop that
+ * waits for one other value still does not end.
+ *
+ * Metal takes a buffer load out of that loop if the address is the same for all
+ * samples. A run then compares with the value from before the exchange of the
+ * run ahead of it, and its loop does not end either. So add a zero to the
+ * address that depends on the sample: the id is below 256. Metal left the
+ * bounded loads in the loop, as measured, but no document promises that.
+ *
+ * Run after the passes that change what the shader reads as its coverage: a
+ * sample that only the sample mask leaves out has a run that writes. */
+bool
+kk_nir_lower_retried_swaps(nir_shader *nir)
+{
+   nir_builder b =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+   nir_def *sample = nir_load_sample_id(&b);
+   nir_def *runs = nir_ine_imm(
+      &b,
+      nir_iand(&b, nir_load_sample_mask_in(&b),
+               nir_ishl(&b, nir_imm_int(&b, 1), sample)),
+      0);
+   struct retried_swaps_state state = {
+      .writes =
+         nir_iand(&b, runs, nir_inot(&b, nir_load_helper_invocation(&b, 1))),
+      .zero = nir_u2u64(&b, nir_ushr_imm(&b, sample, 8)),
+   };
+   bool progress = nir_shader_intrinsics_pass(
+      nir, lower_retried_swap, nir_metadata_control_flow, &state);
+   NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+   return progress;
 }

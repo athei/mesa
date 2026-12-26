@@ -314,6 +314,13 @@ Do the same for a load that is not coherent if a store or an atomic of the
 function to the same image, or to one that may be the same, can run before it. It
 returned the old value too.
 
+Metal takes a buffer load out of the loop as well. A shader that repeats a
+compare-exchange on a buffer until it takes place then compared with the value
+from before the exchange of the first sample, without end. In a shader with such
+a loop, add the 0 to the address of the buffer loads that are in loops. Metal
+left bounded loads (``robustBufferAccess``) where they are, as measured, but they
+get the 0 too.
+
 Metal also takes a SIMD-group operation out of that loop if its operand is the
 same for all samples. It then has the threads that do not run for this sample
 too, and ``simd_broadcast_first()`` can return the value of one of those. The
