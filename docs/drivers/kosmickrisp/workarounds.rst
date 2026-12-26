@@ -262,16 +262,17 @@ KK_WORKAROUND_23
 | CTS test failure:
 | Comments:
 
-A load through a ``coherent device`` pointer may return a value from before
-another threadgroup's store for the rest of the dispatch, also after a barrier
-or a fence with device scope. Seen on M5 with threadgroups that take work from
-a queue in a coherent buffer and wait for each other to fill it: some never saw
-work that was there. Such a wait can run into Metal's time limit.
+On Apple GPUs a plain read of device memory marked ``coherent`` can keep
+returning old contents for as long as the dispatch runs, even though another
+workgroup has written there since. Barriers and fences do not change that, but an
+atomic read does return the new contents. A shader whose workgroups hand work to
+each other through a buffer can therefore wait without end for an item that is
+already there. The driver turns such reads of buffers into atomic reads of 32-bit
+words.
 
-With relaxed atomic loads and stores the same threadgroups saw the stores. Split
-coherent loads and stores of 32-bit values into their components and make them
-atomic. Other sizes are left alone. This does not help threadgroups that the GPU
-does not run while the others wait for them.
+Coherent stores of 32-bit values become atomic too, and vectors are split into
+their components. Other sizes are left alone. This does not help threadgroups
+that the GPU does not run while the others wait for them.
 
 A ``texture.read()`` in a loop has the same problem, on 2D textures and texture
 buffers, with ``memory_coherence_device`` too. A threadgroup that waits for
