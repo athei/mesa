@@ -1883,6 +1883,19 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
    }
 }
 
+/* KK_WORKAROUND_29 */
+static bool
+kk_attachment_needs_shader_resolve(const struct kk_attachment *attachment)
+{
+   const struct vk_image_view *iview = &attachment->iview->vk;
+   struct kk_device *dev =
+      container_of(iview->base.device, struct kk_device, vk);
+   const struct kk_physical_device *pdev = kk_device_physical(dev);
+
+   return iview->image->samples == VK_SAMPLE_COUNT_8_BIT &&
+          !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(29));
+}
+
 bool
 kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
                                     bool rendering_to_whole_framebuffer,
@@ -1893,6 +1906,9 @@ kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
 
    if (attachment->resolve_mode == VK_RESOLVE_MODE_NONE ||
        !attachment->resolve_iview || !attachment->iview)
+      return false;
+
+   if (kk_attachment_needs_shader_resolve(attachment))
       return false;
 
    /* There appears to be a synchronization bug in Metal.

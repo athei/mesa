@@ -49,6 +49,46 @@ info on what was updated.
 Workarounds
 ===========
 
+KK_WORKAROUND_29
+----------------
+| macOS version: 27.3.1
+| Metal ticket: Unreported
+| Metal ticket status:
+| CTS test failure: ``dEQP-VK.pipeline.monolithic.multisample.misc.dynamic_rendering.multi_renderpass.r8g8b8a8_unorm_r16g16b16a16_sfloat_r32g32b32a32_uint_d16_unorm.random_160``, about 1 of 40 runs, and ``random_180`` of the same group
+| Comments:
+
+A render pass that loads attachments with 8 samples and resolves some of them can
+store wrong samples, both of those attachments and of others that it only stores.
+What it resolves is right, but whatever loads or samples the multisampled texture
+later finds a wrong block of 4x4 pixels, at an edge of the image that is inside a
+tile. Seen on an M5 Max, with several draws and shading per sample. Rounds of a
+Metal program with a wrong block:
+
+================================================== ==============
+Pass                                               Wrong
+================================================== ==============
+8 samples, stores and resolves                     264 of 43676
+4 samples, stores and resolves                     0 of 44899
+2 samples, stores and resolves                     0 of 54698
+8 samples, resolves two attachments, stores others 54 of 63159
+8 samples, resolves two attachments, stores none   0 of 52625
+8 samples, only stores, a later one resolves       0 of 45851
+================================================== ==============
+
+The attachments are cleared in passes of their own there. A pass that clears them
+itself gave no wrong round. Barriers between the passes do not help, whatever
+their stages and visibility. A new command buffer between them makes it rarer.
+
+So attachments with 8 samples are never resolved by the render pass, but by a
+shader after it. That includes those the application clears or does not store:
+the pass can be split later, and then has to store and load them. Metal does not
+allow a pass with a resolve texture to only store.
+
+``MESA_KK_DISABLE_WORKAROUNDS=29`` turns it off.
+
+| Log:
+| 2026-12-26: Workaround implemented
+
 KK_WORKAROUND_28
 ----------------
 | macOS version: 27.3.1
