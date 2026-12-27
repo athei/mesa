@@ -85,8 +85,8 @@ depends_on_coverage(nir_function_impl *impl)
  * after the test. A function cannot have both masks, so a shader that depends
  * on the one from before the test keeps that. Run before the passes that read
  * the coverage themselves. */
-static void
-use_tested_coverage(nir_shader *nir)
+void
+kk_nir_use_tested_coverage(nir_shader *nir)
 {
    if (nir->info.fs.early_fragment_tests &&
        !depends_on_coverage(nir_shader_get_entrypoint(nir)))
@@ -265,6 +265,18 @@ kk_nir_lower_discarded_writes(nir_shader *nir)
    return progress;
 }
 
+/* Whether this is the run of the pixel's first covered sample in <sample_mask>,
+ * in a function that Metal runs once for each covered sample. */
+nir_def *
+kk_nir_is_first_sample(nir_builder *b, uint32_t sample_mask)
+{
+   nir_def *covered =
+      nir_iand_imm(b, nir_load_sample_mask_in(b), sample_mask);
+   nir_def *first = nir_iand(b, covered, nir_ineg(b, covered));
+   nir_def *sample = nir_load_sample_id(b);
+   return nir_ieq(b, first, nir_ishl(b, nir_imm_int(b, 1), sample));
+}
+
 /* Metal runs a fragment function that writes memory once for each covered
  * sample. Direct3D runs a shader without sample shading once for its pixel, so
  * let only the run of the first covered sample write. The others still run for
@@ -284,16 +296,12 @@ kk_nir_lower_pixel_writes(nir_shader *nir)
 
    /* With the coverage from before the test, the pixels whose first covered
     * sample failed write nothing. */
-   use_tested_coverage(nir);
+   kk_nir_use_tested_coverage(nir);
 
+   /* msl_lower_static_sample_mask() adds the pipeline's sample mask */
    nir_builder b = nir_builder_at(nir_before_impl(impl));
-   nir_def *covered = nir_load_sample_mask_in(&b);
-   nir_def *first = nir_iand(&b, covered, nir_ineg(&b, covered));
-   nir_def *sample = nir_load_sample_id(&b);
-   nir_def *writes =
-      nir_ieq(&b, first, nir_ishl(&b, nir_imm_int(&b, 1), sample));
    return nir_shader_intrinsics_pass(nir, lower_write, nir_metadata_none,
-                                     writes);
+                                     kk_nir_is_first_sample(&b, UINT32_MAX));
 }
 
 static bool
@@ -322,7 +330,7 @@ kk_nir_prepare_retried_swaps(nir_shader *nir)
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic &&
              is_retried_swap(nir_instr_as_intrinsic(instr))) {
-            use_tested_coverage(nir);
+            kk_nir_use_tested_coverage(nir);
             return true;
          }
       }
