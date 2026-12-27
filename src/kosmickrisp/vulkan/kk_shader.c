@@ -73,15 +73,22 @@ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
 }
 
 static void
-kk_preprocess_nir(UNUSED struct vk_physical_device *vk_pdev, nir_shader *nir,
+kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                   UNUSED const struct vk_pipeline_robustness_state *rs)
 {
+   struct kk_physical_device *pdev =
+      container_of(vk_pdev, struct kk_physical_device, vk);
+
    /* Gather info before preprocess_nir but after some general lowering, so
     * inputs_read and system_values_read are accurately set.
     */
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    NIR_PASS(_, nir, kk_nir_lower_denorm_preserve_ldexp);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       kk_physical_device_instance(pdev)->drirc.misc.centroid_frag_coord)
+      NIR_PASS(_, nir, msl_nir_gather_centroid_frag_coord);
 
    msl_preprocess_nir(nir);
 
@@ -1198,6 +1205,8 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
       if (!ms_bug_present)
          NIR_PASS(_, nir, msl_disable_triangle_merge);
    }
+   NIR_PASS(_, nir, msl_nir_lower_centroid_frag_coord,
+            multisampled ? state->ms->rasterization_samples : 1, partial_mask);
 
    if (retries_swaps)
       NIR_PASS(_, nir, kk_nir_lower_retried_swaps);

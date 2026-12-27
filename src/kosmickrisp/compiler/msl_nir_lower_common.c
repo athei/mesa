@@ -540,6 +540,16 @@ msl_lower_static_sample_mask(nir_shader *nir, uint32_t sample_mask)
    return true;
 }
 
+/* The first covered sample that is in the mask, or the mask's first. */
+static nir_def *
+load_centroid_sample(nir_builder *b, uint32_t mask)
+{
+   nir_def *covered = nir_iand_imm(b, nir_load_sample_mask_in(b), mask);
+   nir_def *left = nir_bcsel(b, nir_ieq_imm(b, covered, 0),
+                             nir_imm_int(b, mask), covered);
+   return nir_find_lsb(b, left);
+}
+
 static bool
 lower_masked_centroid(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -548,12 +558,9 @@ lower_masked_centroid(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    const uint32_t mask = *(const uint32_t *)data;
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *covered = nir_iand_imm(b, nir_load_sample_mask_in(b), mask);
-   nir_def *left = nir_bcsel(b, nir_ieq_imm(b, covered, 0),
-                             nir_imm_int(b, mask), covered);
    nir_def_replace(&intr->def,
                    nir_load_barycentric_at_sample(
-                      b, intr->def.bit_size, nir_find_lsb(b, left),
+                      b, intr->def.bit_size, load_centroid_sample(b, mask),
                       .interp_mode = nir_intrinsic_interp_mode(intr)));
    return true;
 }
@@ -865,26 +872,27 @@ gather_frag_coord_reads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /* Metal's [[position]] is the pixel centre also when the fragment shader runs
- * per sample. x and y move to the sample by its offset from the centre, and z,
- * when the shader reads it, by its derivatives over that offset, which for a
- * primitive's planar depth is the depth interpolated at the sample. The
- * derivatives are taken at the top of the shader, where control flow is
- * uniform. */
+ * per sample. x and y move to a sample by its offset from the centre, and the
+ * components in <planar>, of z and w, by their derivatives over that offset.
+ * For a primitive's planar depth that is the depth interpolated at the sample,
+ * and w is 1 / w of the vertices, which is planar too. The derivatives are
+ * taken at the top of the shader, where control flow is uniform. */
 static nir_def *
-load_sample_frag_coord(nir_builder *b, nir_def *frag_coord, bool reads_z)
+load_frag_coord_at_sample(nir_builder *b, nir_def *frag_coord, nir_def *sample,
+                          nir_component_mask_t planar)
 {
-   nir_def *offset =
-      nir_fadd(b, nir_load_sample_pos_from_id(b, 32u, nir_load_sample_id(b)),
-               nir_imm_vec2(b, -0.5f, -0.5f));
+   nir_def *offset = nir_fadd(b, nir_load_sample_pos_from_id(b, 32u, sample),
+                              nir_imm_vec2(b, -0.5f, -0.5f));
    nir_def *sample_position =
       nir_fadd(b, frag_coord, nir_pad_vector_imm_int(b, offset, 0u, 4u));
-   if (!reads_z)
-      return sample_position;
-   nir_def *z = nir_channel(b, frag_coord, 2);
-   nir_def *sample_z =
-      nir_ffma(b, nir_ddy(b, z), nir_channel(b, offset, 1),
-               nir_ffma(b, nir_ddx(b, z), nir_channel(b, offset, 0), z));
-   return nir_vector_insert_imm(b, sample_position, sample_z, 2);
+   u_foreach_bit(i, planar) {
+      nir_def *z = nir_channel(b, frag_coord, i);
+      nir_def *sample_z =
+         nir_ffma(b, nir_ddy(b, z), nir_channel(b, offset, 1),
+                  nir_ffma(b, nir_ddx(b, z), nir_channel(b, offset, 0), z));
+      sample_position = nir_vector_insert_imm(b, sample_position, sample_z, i);
+   }
+   return sample_position;
 }
 
 static bool
@@ -947,14 +955,97 @@ msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid)
       nir_builder b =
          nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
       state.frag_coord = nir_load_frag_coord(&b);
-      state.sample_frag_coord = load_sample_frag_coord(
-         &b, state.frag_coord, frag_coord_read & BITFIELD_BIT(2));
+      state.sample_frag_coord =
+         load_frag_coord_at_sample(&b, state.frag_coord, nir_load_sample_id(&b),
+                                   frag_coord_read & BITFIELD_BIT(2));
       progress = true;
    }
 
    return nir_shader_intrinsics_pass(nir, lower_sample_shading,
                                      nir_metadata_control_flow, &state) ||
           progress;
+}
+
+static bool
+gather_centroid_frag_coord(nir_builder *b, nir_intrinsic_instr *intr,
+                           UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+   const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   const nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || var->data.mode != nir_var_system_value ||
+       var->data.location != SYSTEM_VALUE_FRAG_COORD || !var->data.centroid)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *position = nir_load_centroid_frag_coord_kk(b);
+   if (deref->deref_type == nir_deref_type_array)
+      position = nir_vector_extract(b, position, deref->arr.index.ssa);
+   nir_def_replace(&intr->def, position);
+   return true;
+}
+
+/* nir_lower_system_values() drops the qualifier, which Vulkan ignores on
+ * FragCoord. Direct3D's SV_Position honours it. */
+bool
+msl_nir_gather_centroid_frag_coord(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, gather_centroid_frag_coord,
+                                     nir_metadata_control_flow, NULL);
+}
+
+struct centroid_frag_coord_state {
+   uint32_t samples;
+   uint32_t mask;
+};
+
+static bool
+lower_centroid_frag_coord(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_centroid_frag_coord_kk)
+      return false;
+
+   const struct centroid_frag_coord_state *state = data;
+   b->cursor = nir_before_impl(b->impl);
+   nir_def *center = nir_load_frag_coord(b);
+   if (state->samples == 1) {
+      nir_def_replace(&intr->def, center);
+      return true;
+   }
+
+   nir_def *position = load_frag_coord_at_sample(
+      b, center, load_centroid_sample(b, state->mask),
+      nir_def_components_read(&intr->def) & BITFIELD_RANGE(2, 2));
+   if (state->mask == state->samples) {
+      nir_def *covered = nir_load_sample_mask_in(b);
+      nir_def *whole = nir_ieq_imm(b, covered, state->samples);
+      position = nir_bcsel(b, nir_ior(b, whole, nir_ieq_imm(b, covered, 0)),
+                           center, position);
+   }
+   nir_def_replace(&intr->def, position);
+   return true;
+}
+
+/* Metal takes no centroid qualifier on [[position]]. The place is the one of
+ * the other centroids: with some of the target's samples in <sample_mask> that
+ * of msl_nir_lower_masked_centroid(), and with 0 for all of them Metal's own,
+ * the centre of a pixel that is covered whole or not at all, or else the first
+ * covered sample. */
+bool
+msl_nir_lower_centroid_frag_coord(nir_shader *nir, unsigned samples,
+                                  uint32_t sample_mask)
+{
+   assert(nir->info.stage == MESA_SHADER_FRAGMENT);
+
+   struct centroid_frag_coord_state state = {.samples = BITFIELD_MASK(samples)};
+   state.mask = sample_mask ? sample_mask : state.samples;
+   if (!nir_shader_intrinsics_pass(nir, lower_centroid_frag_coord,
+                                   nir_metadata_control_flow, &state))
+      return false;
+   BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+   BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
+   return true;
 }
 
 static bool

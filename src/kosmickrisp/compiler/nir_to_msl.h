@@ -89,6 +89,11 @@ bool msl_nir_fences_coherent_load(const nir_shader *nir,
 
 bool msl_lower_static_sample_mask(nir_shader *nir, uint32_t sample_mask);
 bool msl_nir_lower_masked_centroid(nir_shader *nir, uint32_t sample_mask);
+/* Call this before msl_preprocess_nir(), and the second one where
+ * msl_nir_lower_masked_centroid() is called. */
+bool msl_nir_gather_centroid_frag_coord(nir_shader *nir);
+bool msl_nir_lower_centroid_frag_coord(nir_shader *nir, unsigned samples,
+                                       uint32_t sample_mask);
 bool msl_disable_triangle_merge(nir_shader *nir);
 bool msl_ensure_depth_write(nir_shader *nir);
 bool msl_ensure_vertex_position_output(nir_shader *nir);
