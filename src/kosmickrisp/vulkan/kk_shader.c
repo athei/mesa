@@ -1066,11 +1066,22 @@ kk_partial_sample_mask(const struct vk_graphics_pipeline_state *state)
    return mask == samples ? 0 : mask;
 }
 
+/* How a fragment shader runs, which its nir does not tell after
+ * kk_lower_nir(). */
+struct kk_fs_runs {
+   /* see kk_nir_may_wait_for_own_write() */
+   bool may_wait_for_own_write;
+   /* The shader or the pipeline asks for a run per sample. nir_lower_blend also
+    * sets uses_sample_shading when it reads the target. */
+   bool per_sample;
+};
+
 static void
 kk_lower_fs(struct kk_device *dev, nir_shader *nir,
             const struct vk_graphics_pipeline_state *state,
-            bool may_wait_for_own_write)
+            struct kk_fs_runs *runs)
 {
+   const bool may_wait_for_own_write = runs->may_wait_for_own_write;
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
    /* The shader's depth has no effect with forced early tests */
@@ -1079,6 +1090,7 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
 
    nir->info.fs.uses_sample_shading |=
       state->ms && state->ms->sample_shading_enable;
+   runs->per_sample = nir->info.fs.uses_sample_shading;
 
    const bool multisampled =
       state->ms && state->ms->rasterization_samples > 1;
@@ -1143,8 +1155,8 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, msl_nir_fs_io_types);
 
-   if (state->ms && state->ms->rasterization_samples &&
-       state->ms->sample_mask != UINT16_MAX) {
+   if (state->ms && (~state->ms->sample_mask &
+                     BITFIELD_MASK(state->ms->rasterization_samples))) {
 
       /* KK_WORKAROUND_7 */
       if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(7))) {
@@ -1396,9 +1408,8 @@ kk_lower_buffer_io(nir_shader *nir, nir_address_format ssbo_format,
    return progress;
 }
 
-/* Returns whether the shader may wait for its own write, see
- * kk_nir_may_wait_for_own_write(). */
-static bool
+/* Returns how a fragment shader runs. */
+static struct kk_fs_runs
 kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
              const struct vk_pipeline_robustness_state *rs,
              uint32_t set_layout_count,
@@ -1409,7 +1420,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
    if (nir->info.io_lowered)
-      return true;
+      return (struct kk_fs_runs){.may_wait_for_own_write = true};
 
    if (KK_DEBUG(FORCE_ROBUSTNESS))
       rs = &rs_all_supported;
@@ -1420,10 +1431,12 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    NIR_PASS(_, nir, nir_opt_access, &access_options);
    NIR_PASS(_, nir, kk_nir_keep_coherent_loads);
 
-   const bool may_wait_for_own_write =
-      nir->info.stage == MESA_SHADER_FRAGMENT && state->ms &&
-      state->ms->rasterization_samples > 1 &&
-      kk_nir_may_wait_for_own_write(nir);
+   struct kk_fs_runs runs = {
+      .may_wait_for_own_write = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                                state->ms &&
+                                state->ms->rasterization_samples > 1 &&
+                                kk_nir_may_wait_for_own_write(nir),
+   };
 
    /* Massage IO related variables to please Metal */
    if (nir->info.stage == MESA_SHADER_VERTEX) {
@@ -1534,7 +1547,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
             : state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
       kk_lower_hw_vs(dev, nir, state, is_point);
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      kk_lower_fs(dev, nir, state, may_wait_for_own_write);
+      kk_lower_fs(dev, nir, state, &runs);
    }
 
    /* Before the passes that clone texture instructions, so they handle both
@@ -1556,7 +1569,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
     * the lower descriptor pass
     */
    const bool atomic_stores =
-      kk_loses_early_stores(pdev, nir, state, may_wait_for_own_write);
+      kk_loses_early_stores(pdev, nir, state, runs.may_wait_for_own_write);
    NIR_PASS(_, nir, kk_nir_lower_descriptors, rs, set_layout_count,
             set_layouts, features & KK_FEAT_SPARSE_RESIDENCY, atomic_stores);
 
@@ -1578,7 +1591,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
       NIR_PASS(_, nir, kk_nir_lower_null_images);
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   return may_wait_for_own_write;
+   return runs;
 }
 
 static const struct vk_shader_ops kk_shader_ops;
@@ -2070,11 +2083,18 @@ kk_nir_lower_vertex_id_zero_base(struct nir_shader *nir)
    return progress;
 }
 
-/* Counts a run for each covered sample, since Metal runs a function that writes
- * memory once for each. */
+/* Counts the runs that Direct3D has: one for a pixel, or one for each covered
+ * sample with <per_sample>, without the samples that are not in the sample mask.
+ * Metal runs the function once for each covered sample either way, since the
+ * count writes memory, and has no sample mask. */
 static void
-kk_nir_count_fs_invocations(nir_shader *nir, bool multisampled)
+kk_nir_count_fs_invocations(nir_shader *nir,
+                            const struct vk_multisample_state *ms,
+                            bool per_sample)
 {
+   const uint32_t samples = ms ? BITFIELD_MASK(ms->rasterization_samples) : 1;
+   const uint32_t sample_mask = ms ? ms->sample_mask & samples : samples;
+   const bool multisampled = samples > 1;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_shader_gather_info(nir, impl);
 
@@ -2085,6 +2105,11 @@ kk_nir_count_fs_invocations(nir_shader *nir, bool multisampled)
        !(nir->info.outputs_written & late_outputs))
       nir->info.fs.early_fragment_tests = true;
 
+   const bool counts_pixels = multisampled && !per_sample;
+   /* Or a pixel whose first covered sample fails the test does not count */
+   if (counts_pixels)
+      kk_nir_use_tested_coverage(nir);
+
    nir_builder b = nir_builder_at(nir_before_impl(impl));
 
    nir_def *per_draw = nir_load_per_draw_ptr_kk(&b, 1, 64);
@@ -2094,7 +2119,14 @@ kk_nir_count_fs_invocations(nir_shader *nir, bool multisampled)
                    offsetof(struct kk_per_draw_data, fs_invocations)),
       .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
 
-   nir_push_if(&b, nir_inot(&b, nir_load_helper_invocation(&b, 1)));
+   nir_def *counts = nir_inot(&b, nir_load_helper_invocation(&b, 1));
+   if (counts_pixels) {
+      counts = nir_iand(&b, counts, kk_nir_is_first_sample(&b, sample_mask));
+   } else if (sample_mask != samples) {
+      nir_def *bit = nir_ishl(&b, nir_imm_int(&b, 1), nir_load_sample_id(&b));
+      counts = nir_iand(&b, counts, nir_test_mask(&b, bit, sample_mask));
+   }
+   nir_push_if(&b, counts);
    {
       nir_def *run = nir_imm_int(&b, 1);
       /* See kk_nir_lower_sample_subgroups() */
@@ -2236,7 +2268,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
                   struct kk_shader *prev_stage,
                   const struct vk_pipeline_robustness_state *robustness,
                   const struct vk_graphics_pipeline_state *state,
-                  const uint8_t *flat_inputs,
+                  const uint8_t *flat_inputs, bool fs_per_sample,
                   const VkAllocationCallbacks *pAllocator,
                   struct kk_shader **shader_out, bool apply_wa19)
 {
@@ -2395,8 +2427,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
    if (stage == MESA_SHADER_FRAGMENT &&
        dev->vk.enabled_features.pipelineStatisticsQuery) {
       nir_shader *counted = nir_shader_clone(NULL, nir);
-      kk_nir_count_fs_invocations(
-         counted, state && state->ms && state->ms->rasterization_samples > 1);
+      kk_nir_count_fs_invocations(counted, state ? state->ms : NULL,
+                                  fs_per_sample);
       stored &= kk_compile_msl(pdev, counted, stage, state, &shader->fs_stats,
                                &shader->info.atomic64_locked, false);
       shader->info.has_fs_stats = true;
@@ -2441,8 +2473,8 @@ kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
    struct kk_shader *shader = NULL;
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    VkResult result =
-      kk_compile_shader(dev, nir, NULL, &rs_none, NULL, NULL, alloc, &shader,
-                        false);
+      kk_compile_shader(dev, nir, NULL, &rs_none, NULL, NULL, false, alloc,
+                        &shader, false);
    if (result != VK_SUCCESS)
       return result;
 
@@ -3525,7 +3557,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
     * optimization. */
    const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
-   bool fs_may_wait_for_own_write = false;
+   struct kk_fs_runs fs_runs = {0};
    bool takes_from_queue = false;
    for (uint32_t i = 0u; i < shader_count; ++i) {
       const struct vk_shader_compile_info *info = &infos[i];
@@ -3540,11 +3572,11 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
       msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
       if (nir->info.stage == MESA_SHADER_COMPUTE)
          takes_from_queue = kk_nir_takes_from_queue(nir);
-      const bool may_wait_for_own_write = kk_lower_nir(
+      const struct kk_fs_runs runs = kk_lower_nir(
          dev, nir, emulated_stage, info->robustness, info->set_layout_count,
          info->set_layouts, state, features);
       if (nir->info.stage == MESA_SHADER_FRAGMENT)
-         fs_may_wait_for_own_write = may_wait_for_own_write;
+         fs_runs = runs;
 
       if (nir->info.stage == MESA_SHADER_VERTEX)
          vertex_robustness = info->robustness;
@@ -3643,7 +3675,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
          kk_nir_lower_line_stipple_fs(
             fs, slots[0], slots[1],
             kk_needs_discard_tracking(pdev, state, true,
-                                      fs_may_wait_for_own_write));
+                                      fs_runs.may_wait_for_own_write));
       } else {
          mesa_logw("kk: no varyings left for line stipple");
       }
@@ -3669,8 +3701,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
       struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;
       result = kk_compile_shader(
          dev, nir_shaders[i], prev_stage, vertex_robustness, state,
-         i == 0 && vs_needs_flat ? flat_inputs : NULL, pAllocator,
-         &shaders[i], apply_wa19);
+         i == 0 && vs_needs_flat ? flat_inputs : NULL, fs_runs.per_sample,
+         pAllocator, &shaders[i], apply_wa19);
 
       if (result != VK_SUCCESS) {
          /* Clean up all the shaders before this point */
