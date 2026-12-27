@@ -833,6 +833,8 @@ struct lower_sample_shading_state {
    bool uses_interpolant[NUM_TOTAL_VARYING_SLOTS];
    /* msl_nir_lower_masked_centroid() will make the centroids interpolants */
    bool masks_centroid;
+   /* the coverage keeps the samples of the other runs */
+   bool whole_coverage;
    /* the load that takes the fragment coordinate at the sample */
    nir_intrinsic_op frag_coord_op;
    /* the fragment coordinate at the sample, computed at the top of the shader,
@@ -916,6 +918,8 @@ lower_sample_shading(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    if (intr->intrinsic == nir_intrinsic_load_sample_mask_in) {
+      if (state->whole_coverage)
+         return false;
       b->cursor = nir_after_instr(&intr->instr);
       nir_def *sample_id = nir_load_sample_id(b);
       nir_def *sample_bit = nir_ishl(b, nir_imm_int(b, 1), sample_id);
@@ -950,6 +954,7 @@ msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid,
 
    struct lower_sample_shading_state state = {
       .masks_centroid = masks_centroid,
+      .whole_coverage = d3d_inputs,
       .frag_coord_op = d3d_inputs ? nir_intrinsic_load_sample_frag_coord_kk
                                   : nir_intrinsic_load_frag_coord,
    };
