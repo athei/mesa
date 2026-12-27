@@ -87,8 +87,8 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    NIR_PASS(_, nir, kk_nir_lower_denorm_preserve_ldexp);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
-       kk_physical_device_instance(pdev)->drirc.misc.centroid_frag_coord)
-      NIR_PASS(_, nir, msl_nir_gather_centroid_frag_coord);
+       kk_physical_device_instance(pdev)->drirc.misc.d3d_sample_inputs)
+      NIR_PASS(_, nir, msl_nir_gather_d3d_frag_coord);
 
    msl_preprocess_nir(nir);
 
@@ -1120,7 +1120,8 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
     * goes here but need to double check. */
    const uint32_t partial_mask = kk_partial_sample_mask(state);
    if (nir->info.fs.uses_sample_shading)
-      NIR_PASS(_, nir, msl_nir_lower_sample_shading, partial_mask != 0);
+      NIR_PASS(_, nir, msl_nir_lower_sample_shading, partial_mask != 0,
+               kk_physical_device_instance(pdev)->drirc.misc.d3d_sample_inputs);
    /* KK_WORKAROUND_23 */
    if (nir->info.fs.uses_sample_shading && multisampled &&
        nir->info.writes_memory &&
