@@ -957,7 +957,7 @@ msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid)
       state.frag_coord = nir_load_frag_coord(&b);
       state.sample_frag_coord =
          load_frag_coord_at_sample(&b, state.frag_coord, nir_load_sample_id(&b),
-                                   frag_coord_read & BITFIELD_BIT(2));
+                                   frag_coord_read & BITFIELD_RANGE(2, 2));
       progress = true;
    }
 
