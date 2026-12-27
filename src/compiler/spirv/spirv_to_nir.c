@@ -7617,7 +7617,8 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
                  members[i].location == SYSTEM_VALUE_SAMPLE_POS))
                b->shader->info.fs.uses_sample_shading = true;
 
-            if (members[i].mode == nir_var_shader_in && members[i].sample)
+            /* FragCoord is a system value and can have the decoration too */
+            if (members[i].sample)
                b->shader->info.fs.uses_sample_shading = true;
          }
       }
