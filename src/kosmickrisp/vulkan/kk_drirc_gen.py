@@ -26,7 +26,7 @@ def declare_options():
           "Orders render passes that draw to the same memory to work around game bugs",
           c_name="sync_render_passes"),
         B("kk_d3d_sample_inputs", False,
-          "Takes FragCoord as Direct3D does SV_Position: at the centroid or the sample with that decoration, and else at the pixel center",
+          "Takes FragCoord as Direct3D does SV_Position: at the centroid or the sample with that decoration, and else at the pixel center. SampleMask has the whole coverage of the pixel also in a shader that runs per sample, as SV_Coverage does.",
           c_name="d3d_sample_inputs"),
         B("kk_expose_device_local_only_memory_type", False,
           "Expose an extra DEVICE_LOCAL-only memory type on the same heap. Some applications expect memory that is not HOST_VISIBLE, but its presence makes vkd3d-proton treat the device as non-UMA.",
