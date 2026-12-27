@@ -74,7 +74,8 @@ depends_on_coverage(nir_function_impl *impl)
             continue;
          const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
          if (op == nir_intrinsic_load_sample_mask_in ||
-             op == nir_intrinsic_load_barycentric_centroid)
+             op == nir_intrinsic_load_barycentric_centroid ||
+             op == nir_intrinsic_load_centroid_frag_coord_kk)
             return true;
       }
    }

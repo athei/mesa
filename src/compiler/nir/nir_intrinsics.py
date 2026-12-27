@@ -3486,6 +3486,8 @@ intrinsic("load_sampler_handle_kk", [1], 1, [],
 image("fence_kk", extra_indices=[SRC_TYPE])
 # Store clip distance to vertex output.
 store("clip_distance_kk", [], [BASE])
+# frag_coord at the place where Direct3D takes a centroid.
+system_value("centroid_frag_coord_kk", 4)
 # System value indicating whether to emulate depth clamp.
 system_value("is_depth_clamp_emulated_kk", 1, bit_sizes=[1])
 # System value indicating whether to emulate the viewport Z transform.
