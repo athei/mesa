@@ -91,7 +91,7 @@ bool msl_lower_static_sample_mask(nir_shader *nir, uint32_t sample_mask);
 bool msl_nir_lower_masked_centroid(nir_shader *nir, uint32_t sample_mask);
 /* Call this before msl_preprocess_nir(), and the second one where
  * msl_nir_lower_masked_centroid() is called. */
-bool msl_nir_gather_centroid_frag_coord(nir_shader *nir);
+bool msl_nir_gather_d3d_frag_coord(nir_shader *nir);
 bool msl_nir_lower_centroid_frag_coord(nir_shader *nir, unsigned samples,
                                        uint32_t sample_mask);
 bool msl_disable_triangle_merge(nir_shader *nir);
@@ -101,8 +101,10 @@ bool msl_ensure_vertex_point_size_output(nir_shader *nir);
 bool msl_nir_fs_io_types(nir_shader *nir);
 bool msl_nir_vs_io_types(nir_shader *nir);
 bool msl_nir_fake_guard_for_discards(struct nir_shader *nir);
-/* <masks_centroid> if msl_nir_lower_masked_centroid() runs later. */
-bool msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid);
+/* <masks_centroid> if msl_nir_lower_masked_centroid() runs later, and
+ * <d3d_inputs> if msl_nir_gather_d3d_frag_coord() ran before. */
+bool msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid,
+                                  bool d3d_inputs);
 void msl_nir_lower_clip_cull_distance(nir_shader *nir,
                                       unsigned num_cull_distances);
 bool msl_nir_lower_instance_id(nir_shader *nir);

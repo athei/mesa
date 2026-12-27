@@ -833,6 +833,8 @@ struct lower_sample_shading_state {
    bool uses_interpolant[NUM_TOTAL_VARYING_SLOTS];
    /* msl_nir_lower_masked_centroid() will make the centroids interpolants */
    bool masks_centroid;
+   /* the load that takes the fragment coordinate at the sample */
+   nir_intrinsic_op frag_coord_op;
    /* the fragment coordinate at the sample, computed at the top of the shader,
     * and the load it is computed from */
    nir_def *frag_coord;
@@ -860,14 +862,18 @@ gather_fs_input_interpolant_usage(nir_builder *b, nir_intrinsic_instr *intr,
    return at_sample;
 }
 
+struct frag_coord_reads {
+   nir_intrinsic_op op;
+   nir_component_mask_t components;
+};
+
 /* which components of the fragment coordinate the shader reads */
 static bool
 gather_frag_coord_reads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   if (intr->intrinsic == nir_intrinsic_load_frag_coord) {
-      nir_component_mask_t *read = data;
-      *read |= nir_def_components_read(&intr->def);
-   }
+   struct frag_coord_reads *reads = data;
+   if (intr->intrinsic == reads->op)
+      reads->components |= nir_def_components_read(&intr->def);
    return false;
 }
 
@@ -900,7 +906,7 @@ lower_sample_shading(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct lower_sample_shading_state *state = data;
 
-   if (intr->intrinsic == nir_intrinsic_load_frag_coord) {
+   if (intr->intrinsic == state->frag_coord_op) {
       /* without one, no load of the shader is read */
       if (!state->sample_frag_coord || &intr->def == state->frag_coord)
          return false;
@@ -937,27 +943,34 @@ lower_sample_shading(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 bool
-msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid)
+msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid,
+                             bool d3d_inputs)
 {
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
 
-   struct lower_sample_shading_state state = {.masks_centroid = masks_centroid};
+   struct lower_sample_shading_state state = {
+      .masks_centroid = masks_centroid,
+      .frag_coord_op = d3d_inputs ? nir_intrinsic_load_sample_frag_coord_kk
+                                  : nir_intrinsic_load_frag_coord,
+   };
 
    if (nir_shader_intrinsics_pass(nir, gather_fs_input_interpolant_usage,
                                   nir_metadata_all, &state))
       BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID);
 
-   nir_component_mask_t frag_coord_read = 0;
+   struct frag_coord_reads reads = {.op = state.frag_coord_op};
    nir_shader_intrinsics_pass(nir, gather_frag_coord_reads, nir_metadata_all,
-                              &frag_coord_read);
+                              &reads);
    bool progress = false;
-   if (frag_coord_read) {
+   if (reads.components) {
       nir_builder b =
          nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
       state.frag_coord = nir_load_frag_coord(&b);
       state.sample_frag_coord =
          load_frag_coord_at_sample(&b, state.frag_coord, nir_load_sample_id(&b),
-                                   frag_coord_read & BITFIELD_RANGE(2, 2));
+                                   reads.components & BITFIELD_RANGE(2, 2));
+      BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+      BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID);
       progress = true;
    }
 
@@ -967,31 +980,35 @@ msl_nir_lower_sample_shading(nir_shader *nir, bool masks_centroid)
 }
 
 static bool
-gather_centroid_frag_coord(nir_builder *b, nir_intrinsic_instr *intr,
-                           UNUSED void *data)
+gather_d3d_frag_coord(nir_builder *b, nir_intrinsic_instr *intr,
+                      UNUSED void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_deref)
       return false;
    const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
    const nir_variable *var = nir_deref_instr_get_variable(deref);
    if (!var || var->data.mode != nir_var_system_value ||
-       var->data.location != SYSTEM_VALUE_FRAG_COORD || !var->data.centroid)
+       var->data.location != SYSTEM_VALUE_FRAG_COORD ||
+       !(var->data.centroid || var->data.sample))
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *position = nir_load_centroid_frag_coord_kk(b);
+   nir_def *position = var->data.sample ? nir_load_sample_frag_coord_kk(b)
+                                        : nir_load_centroid_frag_coord_kk(b);
    if (deref->deref_type == nir_deref_type_array)
       position = nir_vector_extract(b, position, deref->arr.index.ssa);
    nir_def_replace(&intr->def, position);
    return true;
 }
 
-/* nir_lower_system_values() drops the qualifier, which Vulkan ignores on
- * FragCoord. Direct3D's SV_Position honours it. */
+/* nir_lower_system_values() drops the qualifiers. Vulkan ignores centroid on
+ * FragCoord and has it at the sample in every shader that runs per sample.
+ * Direct3D's SV_Position is at the centroid or the sample with the qualifier,
+ * and without one always at the centre. */
 bool
-msl_nir_gather_centroid_frag_coord(nir_shader *nir)
+msl_nir_gather_d3d_frag_coord(nir_shader *nir)
 {
-   return nir_shader_intrinsics_pass(nir, gather_centroid_frag_coord,
+   return nir_shader_intrinsics_pass(nir, gather_d3d_frag_coord,
                                      nir_metadata_control_flow, NULL);
 }
 
