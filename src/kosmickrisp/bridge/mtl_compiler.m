@@ -34,9 +34,9 @@
  * four interruptions. An interrupted compile gets one more try while no other
  * compile runs, so that only the shader that crashes the service fails.
  *
- * Compiles hold the lock shared, retries exclusively. It covers one
- * synchronous call into Metal and the use of given_up, and nothing that waits
- * for another thread of the process. */
+ * Compiles hold the lock shared, retries exclusively. It covers one compile,
+ * waiting for Metal's completion handler included, and the use of given_up,
+ * and nothing that waits for another thread of the driver. */
 static pthread_rwlock_t compile_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* The names of what was interrupted in its retry too, and so does not stop the
@@ -48,6 +48,29 @@ was_interrupted(NSError *error)
 {
    /* The code is that of any other compile error */
    return [error.localizedDescription containsString:@"XPC_ERROR_CONNECTION_INTERRUPTED"];
+}
+
+/* Starts a compile with a completion handler of Metal's and waits for it.
+ * Metal runs the synchronous compiles of a process one after the other,
+ * whichever threads and compilers they come from, but those with a completion
+ * handler at the same time. */
+static id
+wait_for_compile(NSError **error, void (^start)(void (^done)(id, NSError *)))
+{
+   __block id result = nil;
+   __block NSError *result_error = nil;
+   dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+
+   start(^(id object, NSError *err) {
+      result = [object retain];
+      result_error = [err retain];
+      dispatch_semaphore_signal(semaphore);
+   });
+   dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+   dispatch_release(semaphore);
+
+   *error = [result_error autorelease];
+   return result;
 }
 
 /* get_name names the source and all options of the compile. */
@@ -149,7 +172,11 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
       NSError *error = nil;
       id<MTLLibrary> lib = compile_with_retry(
          ^{ return [NSString stringWithFormat:@"library %016" PRIx64, hash]; }, &error,
-         ^id(NSError **err) { return [comp newLibraryWithDescriptor:desc error:err]; });
+         ^id(NSError **err) {
+            return wait_for_compile(err, ^(void (^done)(id, NSError *)) {
+               [comp newLibraryWithDescriptor:desc completionHandler:done];
+            });
+         });
 
       if (lib == nil) {
          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);
@@ -420,7 +447,9 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
                                               render_options_hash(desc)];
          },
          &error, ^id(NSError **err) {
-            return [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil error:err];
+            return wait_for_compile(err, ^(void (^done)(id, NSError *)) {
+               [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil completionHandler:done];
+            });
          });
 
       if (pipeline == nil && report_failure) {
