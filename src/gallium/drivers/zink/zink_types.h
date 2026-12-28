@@ -1161,8 +1161,10 @@ struct zink_gfx_pipeline_cache_entry {
    struct zink_gfx_pipeline_state state;
    VkPipeline pipeline;
    struct zink_gfx_program *prog;
-   /* GPL only */
+   /* background compiles */
    struct util_queue_fence fence;
+   /* the only pipeline is compiled on pipeline_compile_thread, so it must not be read before the fence is signalled */
+   bool async;
    /* the optimized compile has not been queued yet */
    bool compile_pending;
    /* batches the entry has been used in, up to ZINK_FULL_PROG_BATCHES */
@@ -1584,6 +1586,8 @@ struct zink_screen {
    struct disk_cache *disk_cache;
    struct util_queue cache_put_thread;
    struct util_queue cache_get_thread;
+   /* only initialized with driconf.async_pipeline_compile */
+   struct util_queue pipeline_compile_thread;
 
    /* there are 5 gfx stages, but VS and FS are assumed to be always present,
     * thus only 3 stages need to be considered, giving 2^3 = 8 program caches.
@@ -1698,6 +1702,7 @@ struct zink_screen {
       bool inline_uniforms;
       bool emulate_point_smooth;
       bool zink_shader_object_enable;
+      bool async_pipeline_compile;
    } driconf;
 
    struct zink_format_props format_props[PIPE_FORMAT_COUNT];

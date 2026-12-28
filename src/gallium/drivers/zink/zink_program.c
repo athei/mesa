@@ -35,6 +35,7 @@
 #include "zink_inlines.h"
 
 #include "util/memstream.h"
+#include "util/os_time.h"
 #include "util/u_debug.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
@@ -1054,6 +1055,116 @@ zink_gfx_program_compile_queue(struct zink_context *ctx, struct zink_gfx_pipelin
    }
 }
 
+/* how long a draw waits for its pipeline before it is skipped: enough for small shaders and for shaders
+ * which the driver has cached, so only the slow compiles are visible
+ */
+#define ZINK_ASYNC_PIPELINE_WAIT_NS (15 * 1000 * 1000)
+
+/* the objects which the pipeline state points to belong to the frontend, which may delete them during the compile */
+struct zink_async_pipeline_job {
+   struct zink_gfx_pipeline_cache_entry *pc_entry;
+   VkPrimitiveTopology vkmode;
+   struct zink_gfx_pipeline_state state;
+   struct zink_vertex_elements_hw_state element_state;
+   struct zink_blend_state blend_state;
+   struct zink_depth_stencil_alpha_hw_state dsa_state;
+   struct zink_shader_object objs[MESA_SHADER_MESH_STAGES];
+};
+
+static void
+async_pipeline_compile_job(void *data, void *gdata, int thread_index)
+{
+   struct zink_async_pipeline_job *job = data;
+   struct zink_screen *screen = gdata;
+   struct zink_gfx_program *prog = job->pc_entry->prog;
+
+   job->pc_entry->pipeline = zink_create_gfx_pipeline(screen, prog, job->objs, &job->state,
+                                                      job->element_state.binding_map, job->vkmode, true);
+   if (job->pc_entry->pipeline)
+      zink_screen_update_pipeline_cache(screen, &prog->base, true);
+}
+
+static void
+async_pipeline_cleanup_job(void *data, void *gdata, int thread_index)
+{
+   free(data);
+}
+
+/* Only draws whose results later frames replace can be skipped: that is the case for the geometry of a scene,
+ * which is drawn with a depth test. Other passes may run only once, e.g. for a lookup table or a cached shadow
+ * map, or read their own earlier results, e.g. for the exposure, so skipping one can break all later frames.
+ */
+static bool
+can_skip_draws(const struct zink_context *ctx, const struct zink_gfx_program *prog)
+{
+   if (ctx->blitting || ctx->unordered_blitting || ctx->num_so_targets)
+      return false;
+   /* the result of the query would be wrong */
+   if (ctx->occlusion_query_active || ctx->primitives_generated_active)
+      return false;
+   if (!ctx->fb_state.nr_cbufs || !ctx->fb_state.zsbuf.texture ||
+       !ctx->gfx_pipeline_state.dyn_state1.depth_stencil_alpha_state->depth_test)
+      return false;
+   for (unsigned i = 0; i < ARRAY_SIZE(prog->shaders); i++) {
+      if (prog->shaders[i] && prog->shaders[i]->info.writes_memory)
+         return false;
+   }
+   return true;
+}
+
+/* compile the pipeline of a new cache entry in the background, and give it a moment to finish:
+ * returns false if the caller has to compile it
+ */
+bool
+zink_gfx_pipeline_compile_async(struct zink_context *ctx, struct zink_gfx_pipeline_cache_entry *pc_entry, VkPrimitiveTopology vkmode)
+{
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
+   const struct zink_gfx_pipeline_state *state = &pc_entry->state;
+
+   if (!screen->driconf.async_pipeline_compile || zink_debug & ZINK_DEBUG_NOBGC)
+      return false;
+   /* the state is only hashed correctly for the next draw once there is a pipeline */
+   if (!state->pipeline || !state->element_state || !state->dyn_state1.depth_stencil_alpha_state)
+      return false;
+   if (!can_skip_draws(ctx, pc_entry->prog))
+      return false;
+
+   struct zink_async_pipeline_job *job = malloc(sizeof(*job));
+   if (!job)
+      return false;
+   job->pc_entry = pc_entry;
+   job->vkmode = vkmode;
+   job->state = *state;
+   job->state.rendering_info.pColorAttachmentFormats = job->state.rendering_formats;
+   job->element_state = *state->element_state;
+   job->state.element_state = &job->element_state;
+   job->dsa_state = *state->dyn_state1.depth_stencil_alpha_state;
+   job->state.dyn_state1.depth_stencil_alpha_state = &job->dsa_state;
+   if (state->blend_state) {
+      job->blend_state = *state->blend_state;
+      job->state.blend_state = &job->blend_state;
+   }
+   /* the modules live as long as the program, which waits for the job, but the bound ones change with the shader keys */
+   memcpy(job->objs, pc_entry->prog->objs, sizeof(job->objs));
+
+   pc_entry->async = true;
+   util_queue_add_job(&screen->pipeline_compile_thread, job, &pc_entry->fence,
+                      async_pipeline_compile_job, async_pipeline_cleanup_job, 0);
+   if (!util_queue_fence_wait_timeout(&pc_entry->fence, os_time_get_nano() + ZINK_ASYNC_PIPELINE_WAIT_NS))
+      perf_debug(ctx, "zink[gfx_compile]: draws are skipped until their pipeline is compiled\n");
+   return true;
+}
+
+/* before the program of the entry goes away: wait for a compile which runs, and drop one which has not started */
+void
+zink_gfx_pipeline_cache_entry_finish(struct zink_screen *screen, struct zink_gfx_pipeline_cache_entry *pc_entry)
+{
+   if (pc_entry->async)
+      util_queue_drop_job(&screen->pipeline_compile_thread, &pc_entry->fence);
+   else
+      util_queue_fence_wait(&pc_entry->fence);
+}
+
 void
 zink_program_finish(struct zink_context *ctx, struct zink_program *pg)
 {
@@ -1064,7 +1175,7 @@ zink_program_finish(struct zink_context *ctx, struct zink_program *pg)
    for (int i = 0; i < ARRAY_SIZE(prog->pipelines); ++i) {
       hash_table_foreach(&prog->pipelines[i], entry) {
          struct zink_gfx_pipeline_cache_entry *pc_entry = entry->data;
-         util_queue_fence_wait(&pc_entry->fence);
+         zink_gfx_pipeline_cache_entry_finish(zink_screen(ctx->base.screen), pc_entry);
       }
    }
 }
@@ -1933,6 +2044,11 @@ zink_destroy_gfx_program(struct zink_screen *screen,
 {
    util_queue_fence_wait(&prog->base.cache_fence);
    util_queue_drop_job(&screen->cache_get_thread, &prog->bg_fence);
+   /* the compiles use the shader modules */
+   for (int i = 0; i < ARRAY_SIZE(prog->pipelines); ++i) {
+      hash_table_foreach(&prog->pipelines[i], entry)
+         zink_gfx_pipeline_cache_entry_finish(screen, entry->data);
+   }
    for (unsigned i = 0; i < ARRAY_SIZE(prog->draw_variant_zm); i++) {
       if (prog->draw_variant_zm[i])
          zink_destroy_shader_module(screen, prog->draw_variant_zm[i]);
@@ -1943,7 +2059,6 @@ zink_destroy_gfx_program(struct zink_screen *screen,
       hash_table_foreach(&prog->pipelines[i], entry) {
          struct zink_gfx_pipeline_cache_entry *pc_entry = entry->data;
 
-         util_queue_fence_wait(&pc_entry->fence);
          VKSCR(DestroyPipeline)(screen->dev, pc_entry->pipeline, NULL);
          VKSCR(DestroyPipeline)(screen->dev, pc_entry->gpl.unoptimized_pipeline, NULL);
          free(pc_entry);

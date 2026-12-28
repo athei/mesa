@@ -1698,6 +1698,10 @@ zink_destroy_screen(struct pipe_screen *pscreen)
       _mesa_set_fini(&screen->mesh_pipeline_libs[i], NULL);
 
    u_transfer_helper_destroy(pscreen->transfer_helper);
+   if (util_queue_is_initialized(&screen->pipeline_compile_thread)) {
+      util_queue_finish(&screen->pipeline_compile_thread);
+      util_queue_destroy(&screen->pipeline_compile_thread);
+   }
    if (util_queue_is_initialized(&screen->cache_get_thread)) {
       util_queue_finish(&screen->cache_get_thread);
       util_queue_destroy(&screen->cache_get_thread);
@@ -3818,6 +3822,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       //screen->driconf.inline_uniforms = driQueryOptionb(config->options, "radeonsi_inline_uniforms");
       screen->driconf.emulate_point_smooth = driQueryOptionb(config->options, "zink_emulate_point_smooth");
       screen->driconf.zink_shader_object_enable = driQueryOptionb(config->options, "zink_shader_object_enable");
+      screen->driconf.async_pipeline_compile = driQueryOptionb(config->options, "zink_async_pipeline_compile");
    }
 
    simple_mtx_lock(&instance_lock);
@@ -4101,6 +4106,11 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       goto fail;
    }
    if (!util_queue_init(&screen->cache_get_thread, "zcfq", 8, 4,
+                        UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY, screen))
+      goto fail;
+   /* a queue of its own: these jobs can take seconds, and draws wait for the jobs of cache_get_thread */
+   if (screen->driconf.async_pipeline_compile &&
+       !util_queue_init(&screen->pipeline_compile_thread, "zpipe", 8, 4,
                         UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY, screen))
       goto fail;
    populate_format_props(screen);

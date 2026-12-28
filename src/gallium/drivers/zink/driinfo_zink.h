@@ -8,6 +8,7 @@ DRI_CONF_SECTION_END
 DRI_CONF_SECTION_PERFORMANCE
 DRI_CONF_MESA_GLTHREAD_DRIVER(true)
 DRI_CONF_OPT_B(zink_shader_object_enable, false, "Enable support for EXT_shader_object")
+DRI_CONF_OPT_B(zink_async_pipeline_compile, false, "Compile slow graphics pipelines in the background and skip their draws until they are ready")
 DRI_CONF_SECTION_END
 
 DRI_CONF_SECTION_QUALITY

@@ -283,6 +283,8 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
                /* trigger async optimized pipeline compile if this was the fast-linked unoptimized pipeline */
                zink_gfx_program_compile_queue(ctx, pc_entry);
          }
+      } else if (!IS_MESH && !HAVE_LIB && zink_gfx_pipeline_compile_async(ctx, pc_entry, vkmode)) {
+         /* checked below: the draw is skipped unless the compile was fast */
       } else {
          /* optimize by default only when expecting precompiles in order to reduce stuttering */
          if (DYNAMIC_STATE != ZINK_DYNAMIC_VERTEX_INPUT2 && DYNAMIC_STATE != ZINK_DYNAMIC_VERTEX_INPUT && !IS_MESH)
@@ -293,13 +295,21 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
             /* trigger async optimized pipeline compile if this was an unoptimized pipeline */
             zink_gfx_program_compile_queue(ctx, pc_entry);
       }
-      if (pc_entry->pipeline == VK_NULL_HANDLE)
-         return VK_NULL_HANDLE;
+      if (!pc_entry->async) {
+         if (pc_entry->pipeline == VK_NULL_HANDLE)
+            return VK_NULL_HANDLE;
 
-      zink_screen_update_pipeline_cache(screen, &prog->base, false);
+         zink_screen_update_pipeline_cache(screen, &prog->base, false);
+      }
    }
 
    struct zink_gfx_pipeline_cache_entry *cache_entry = (struct zink_gfx_pipeline_cache_entry *)entry->data;
+   if (unlikely(cache_entry->async) &&
+       (!util_queue_fence_is_signalled(&cache_entry->fence) || !cache_entry->pipeline)) {
+      /* state->pipeline is still the pipeline of an earlier draw, so the next draw must not take the shortcut above */
+      state->modules_changed = true;
+      return VK_NULL_HANDLE;
+   }
    if (unlikely(cache_entry->compile_pending))
       zink_gfx_program_compile_queue(ctx, cache_entry);
    if (IS_MESH)

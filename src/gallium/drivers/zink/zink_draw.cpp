@@ -1055,6 +1055,8 @@ zink_draw_atoms(struct zink_context *ctx,
          case ZINK_ATOM_PIPELINE:
             if (!update_gfx_pipeline<DYNAMIC_STATE, BATCH_CHANGED>(ctx, bs, mode, &pipeline_changed)) {
                zink_mark_atom_dirty(ctx, ZINK_ATOM_PIPELINE);
+               /* the index buffer of this draw was not bound */
+               ctx->index_buffer = NULL;
                if (VBS == ZINK_VBS_UNOWNED)
                   zink_mark_atom_dirty(ctx, ZINK_ATOM_VERTEX_BUFFERS);
                return;

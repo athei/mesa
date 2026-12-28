@@ -136,6 +136,10 @@ uint32_t hash_gfx_input_dynamic(const void *key);
 
 void
 zink_gfx_program_compile_queue(struct zink_context *ctx, struct zink_gfx_pipeline_cache_entry *pc_entry);
+bool
+zink_gfx_pipeline_compile_async(struct zink_context *ctx, struct zink_gfx_pipeline_cache_entry *pc_entry, VkPrimitiveTopology vkmode);
+void
+zink_gfx_pipeline_cache_entry_finish(struct zink_screen *screen, struct zink_gfx_pipeline_cache_entry *pc_entry);
 void
 zink_program_finish(struct zink_context *ctx, struct zink_program *pg);
 

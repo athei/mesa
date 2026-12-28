@@ -6287,7 +6287,7 @@ gfx_shader_prune(struct zink_screen *screen, struct zink_shader *shader)
          hash_table_foreach(&prog->pipelines[i], table_entry) {
             struct zink_gfx_pipeline_cache_entry *pc_entry = table_entry->data;
 
-            util_queue_fence_wait(&pc_entry->fence);
+            zink_gfx_pipeline_cache_entry_finish(screen, pc_entry);
          }
       }
    }
