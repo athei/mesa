@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "msl_language_version.h"
 #include "nir.h"
 
 #define MSL_MAX_SAMPLERS 4096
@@ -23,6 +24,9 @@ struct nir_to_msl_options {
     * the render target has. This leads to an incorrect calculation of the
     * component count for the render target formats. */
    uint8_t rts_component_count[MAX_DRAW_BUFFERS];
+
+   /* Set by nir_to_msl: the version to compile the text with */
+   enum msl_language_version language_version;
 };
 
 /* Assumes nir_shader_gather_info has been called beforehand. */

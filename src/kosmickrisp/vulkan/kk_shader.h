@@ -14,6 +14,7 @@
 
 #include "kosmickrisp/bridge/mtl_format.h"
 #include "kosmickrisp/bridge/mtl_types.h"
+#include "kosmickrisp/compiler/msl_language_version.h"
 
 #include "poly/nir/poly_nir.h"
 
@@ -208,6 +209,7 @@ struct msl_compile_data {
    char *code;
    uint32_t code_size;
    uint32_t uncompressed_size;
+   enum msl_language_version language_version;
 };
 
 struct kk_shader {

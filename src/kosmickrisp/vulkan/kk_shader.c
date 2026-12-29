@@ -1630,8 +1630,11 @@ kk_msl_free(struct msl_compile_data *data)
  * pipeline keeps it for its lifetime and pipeline caches serialize it.
  * Returns false when out of memory. */
 static bool
-kk_msl_store(const char *msl, struct msl_compile_data *data)
+kk_msl_store(const char *msl, enum msl_language_version language_version,
+             struct msl_compile_data *data)
 {
+   data->language_version = language_version;
+
    size_t size = strlen(msl) + 1;
    if (size > UINT32_MAX)
       return false;
@@ -1714,7 +1717,9 @@ kk_msl_new_library(struct kk_device *device,
    }
 
    mtl_library *library = mtl_new_library(
-      device->mtl_compiler_handle, msl, pdev->info.msl_version,
+      device->mtl_compiler_handle, msl,
+      MIN2((enum mtl_language_version)data->language_version,
+           pdev->info.msl_version),
       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST,
       preserve_invariance);
    ralloc_free(variant);
@@ -2252,7 +2257,8 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    if (KK_DEBUG(MSL))
       mesa_logi("%s\n", msl);
 
-   bool stored = kk_msl_store(msl, data);
+   bool stored =
+      kk_msl_store(msl, translate_options.language_version, data);
    ralloc_free(msl);
    ralloc_free(nir);
 
@@ -3870,6 +3876,7 @@ kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
    uint32_t code_size = data->code ? data->code_size : 0;
    blob_write_uint32(blob, code_size);
    blob_write_uint32(blob, code_size ? data->uncompressed_size : 0);
+   blob_write_uint32(blob, code_size ? data->language_version : 0);
    blob_write_bytes(blob, data->code, code_size);
 }
 
@@ -3905,12 +3912,19 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
 {
    const uint32_t code_size = blob_read_uint32(blob);
    const uint32_t uncompressed_size = blob_read_uint32(blob);
+   const uint32_t language_version = blob_read_uint32(blob);
    const char *code = blob_read_bytes(blob, code_size);
    if (blob->overrun || (code_size == 0 && uncompressed_size != 0))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
    if (code_size == 0)
       return VK_SUCCESS;
+
+   /* Metal throws an exception for a version it does not know */
+   if (language_version != MSL_VERSION_3_0 &&
+       language_version != MSL_VERSION_3_2 &&
+       language_version != MSL_VERSION_NEWEST)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
    /* Text that is not compressed is used as it is */
    if (uncompressed_size == 0 && code[code_size - 1] != '\0')
@@ -3922,6 +3936,7 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
 
    data->code_size = code_size;
    data->uncompressed_size = uncompressed_size;
+   data->language_version = language_version;
 
    return VK_SUCCESS;
 }

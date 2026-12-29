@@ -4,6 +4,7 @@
 
 libmsl_compiler_files = files(
     'nir_to_msl.c',
+    'msl_language_version.c',
     'msl_type_inference.c',
     'msl_iomap.c',
     'msl_nir_gather_common.c',
@@ -42,7 +43,10 @@ if with_tests
     'msl_compiler_tests',
     executable(
       'msl_compiler_tests',
-      files('tests/opt_known_branches_tests.cpp'),
+      files(
+        'tests/language_version_tests.cpp',
+        'tests/opt_known_branches_tests.cpp',
+      ),
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_gtest, idep_nir, idep_mesautil],
       link_with : libmsl_compiler,

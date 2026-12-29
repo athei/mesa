@@ -3145,6 +3145,8 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
     */
    rename_main_entrypoint(shader);
    msl_nir_lower_nesting(shader);
+   options->language_version =
+      msl_shader_language_version(shader, options->disabled_workarounds);
 
    struct nir_to_msl_ctx ctx = {
       .shader = shader,
