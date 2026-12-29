@@ -34,6 +34,10 @@
  * four interruptions. An interrupted compile gets one more try while no other
  * compile runs, so that only the shader that crashes the service fails.
  *
+ * Metal remembers the failure of an interrupted compile for the life of the
+ * process and returns it for the same text without another compile, also from
+ * a new library or compiler. A comment more in the text makes it compile again.
+ *
  * Compiles hold the lock shared, retries exclusively. It covers one
  * synchronous call into Metal and the use of given_up, and nothing that waits
  * for another thread of the process. */
@@ -46,16 +50,23 @@ static NSMutableSet<NSString *> *given_up;
 static bool
 was_interrupted(NSError *error)
 {
-   /* The code is that of any other compile error */
+   /* Pipelines: the domain ends in the name of the GPU. A refusal for too much
+    * threadgroup memory has code 3. Should another refusal have code 2, it
+    * costs one more compile and then fails as well. */
+   if ([error.domain hasPrefix:@"AGXMetal"] && error.code == 2)
+      return true;
+
+   /* Libraries, whose code is that of any other compile error */
    return [error.localizedDescription containsString:@"XPC_ERROR_CONNECTION_INTERRUPTED"];
 }
 
-/* get_name names the source and all options of the compile. */
+/* get_name names the source and all options of the compile. compile gets true
+ * for the retry, which must not use a text that Metal has seen before. */
 static id
-compile_with_retry(NSString * (^get_name)(void), NSError **error, id (^compile)(NSError **))
+compile_with_retry(NSString * (^get_name)(void), NSError **error, id (^compile)(NSError **, bool))
 {
    pthread_rwlock_rdlock(&compile_lock);
-   id result = compile(error);
+   id result = compile(error, false);
    pthread_rwlock_unlock(&compile_lock);
 
    if (result != nil || !was_interrupted(*error))
@@ -73,7 +84,7 @@ compile_with_retry(NSString * (^get_name)(void), NSError **error, id (^compile)(
    /* Another thread may have given it up in the meantime */
    retry = ![given_up containsObject:name];
    if (retry) {
-      result = compile(error);
+      result = compile(error, true);
       if (result == nil && was_interrupted(*error)) {
          outcome = "it was on its own too";
          if (given_up == nil)
@@ -99,6 +110,41 @@ function_hash(MTL4FunctionDescriptor *function)
 {
    id<MTLLibrary> lib = ((MTL4LibraryFunctionDescriptor *)function).library;
    return [objc_getAssociatedObject(lib, &library_hash_key) unsignedLongLongValue];
+}
+
+/* The key of the descriptor that a library was compiled from. The retry of a
+ * pipeline adds to its text, also when the library is from a retry itself. */
+static const char library_desc_key;
+
+static id<MTLLibrary>
+new_library(id<MTL4Compiler> compiler, MTL4LibraryDescriptor *desc, bool retry, NSError **error)
+{
+   if (retry) {
+      MTL4LibraryDescriptor *again = [[MTL4LibraryDescriptor new] autorelease];
+      again.source = [desc.source stringByAppendingString:@"\n// retry\n"];
+      again.options = desc.options;
+      desc = again;
+   }
+   id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:desc error:error];
+   if (lib != nil)
+      objc_setAssociatedObject(lib, &library_desc_key, desc, OBJC_ASSOCIATION_RETAIN);
+   return lib;
+}
+
+/* The function from a library made for the retry, nil when that failed */
+static MTL4FunctionDescriptor *
+retry_function(id<MTL4Compiler> compiler, MTL4FunctionDescriptor *function, NSError **error)
+{
+   MTL4LibraryFunctionDescriptor *old = (MTL4LibraryFunctionDescriptor *)function;
+   id<MTLLibrary> lib = new_library(
+      compiler, objc_getAssociatedObject(old.library, &library_desc_key), true, error);
+   if (lib == nil)
+      return nil;
+
+   MTL4LibraryFunctionDescriptor *desc = [[MTL4LibraryFunctionDescriptor new] autorelease];
+   desc.name = old.name;
+   desc.library = [lib autorelease];
+   return desc;
 }
 
 /* Compiler */
@@ -149,7 +195,7 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
       NSError *error = nil;
       id<MTLLibrary> lib = compile_with_retry(
          ^{ return [NSString stringWithFormat:@"library %016" PRIx64, hash]; }, &error,
-         ^id(NSError **err) { return [comp newLibraryWithDescriptor:desc error:err]; });
+         ^id(NSError **err, bool retry) { return new_library(comp, desc, retry, err); });
 
       if (lib == nil) {
          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);
@@ -209,7 +255,13 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
                                               function_hash(desc.computeFunctionDescriptor),
                                               max_total_threads_per_threadgroup];
          },
-         &error, ^id(NSError **err) {
+         &error, ^id(NSError **err, bool retry) {
+            if (retry) {
+               desc.computeFunctionDescriptor =
+                  retry_function(comp, desc.computeFunctionDescriptor, err);
+               if (desc.computeFunctionDescriptor == nil)
+                  return nil;
+            }
             return [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil error:err];
          });
 
@@ -419,8 +471,22 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
                                               function_hash(desc.fragmentFunctionDescriptor),
                                               render_options_hash(desc)];
          },
-         &error, ^id(NSError **err) {
-            return [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil error:err];
+         &error, ^id(NSError **err, bool retry) {
+            MTL4RenderPipelineDescriptor *d = desc;
+            if (retry) {
+               d = [[desc copy] autorelease];
+               d.vertexFunctionDescriptor =
+                  retry_function(comp, desc.vertexFunctionDescriptor, err);
+               if (d.vertexFunctionDescriptor == nil)
+                  return nil;
+               if (desc.fragmentFunctionDescriptor != nil) {
+                  d.fragmentFunctionDescriptor =
+                     retry_function(comp, desc.fragmentFunctionDescriptor, err);
+                  if (d.fragmentFunctionDescriptor == nil)
+                     return nil;
+               }
+            }
+            return [comp newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:err];
          });
 
       if (pipeline == nil && report_failure) {
