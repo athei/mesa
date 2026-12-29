@@ -3767,6 +3767,7 @@ nir_tex_instr_src_type(const nir_tex_instr *instr, unsigned src)
    case nir_tex_src_sampler_2_heap_offset:
    case nir_tex_src_var_handle_pan:
    case nir_tex_src_var_buf_offset_pan:
+   case nir_tex_src_minmax_kk:
       return nir_type_uint;
 
    case nir_num_tex_src_types:
@@ -3787,6 +3788,8 @@ nir_tex_instr_src_size(const nir_tex_instr *instr, unsigned src)
        * txf_ms_mcs_intel
        */
       return 4;
+   case nir_tex_src_minmax_kk:
+      return 3;
    case nir_tex_src_box_size:
       return 2;
    case nir_tex_src_ref_coord:

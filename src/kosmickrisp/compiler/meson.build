@@ -13,6 +13,7 @@ libmsl_compiler_files = files(
     'msl_nir_lower_nesting.c',
     'msl_nir_lower_subgroups.c',
     'msl_nir_opt_known_branches.c',
+    'msl_sampler_minmax.c',
 )
 
 msl_nir_algebraic_c = custom_target(

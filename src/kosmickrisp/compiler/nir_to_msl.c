@@ -5,6 +5,7 @@
  */
 
 #include "nir_to_msl.h"
+#include "kk_sampler_flags.h"
 #include "msl_private.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -2292,6 +2293,121 @@ unclamped_lod_to_msl(struct nir_to_msl_ctx *ctx, nir_src *texhandle,
    src_to_msl(ctx, bias);
 }
 
+/* The LOD of a sample before the clamps of its sampler */
+static void
+sampler_minmax_lod_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+{
+   nir_src *texhandle = nir_tex_get_src(tex, nir_tex_src_texture_handle);
+   nir_src *lod = nir_tex_get_src(tex, nir_tex_src_lod);
+   nir_src *ddx = nir_tex_get_src(tex, nir_tex_src_ddx);
+   nir_src *bias = nir_tex_get_src(tex, nir_tex_src_bias);
+
+   if (lod) {
+      src_to_msl(ctx, lod);
+   } else if (ddx) {
+      /* nir_lower_tex() leaves none for cubes */
+      assert(tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE);
+      const bool is_3d = tex->sampler_dim == GLSL_SAMPLER_DIM_3D;
+      P(ctx, "kk_minmax_gradient_lod(");
+      src_to_msl(ctx, ddx);
+      P(ctx, ", ");
+      src_to_msl(ctx, nir_tex_get_src(tex, nir_tex_src_ddy));
+      P(ctx, ", float%u(", is_3d ? 3u : 2u);
+      src_to_msl(ctx, texhandle);
+      P(ctx, ".get_width(), ");
+      src_to_msl(ctx, texhandle);
+      P(ctx, ".get_height()");
+      if (is_3d) {
+         P(ctx, ", ");
+         src_to_msl(ctx, texhandle);
+         P(ctx, ".get_depth()");
+      }
+      P(ctx, "))");
+   } else {
+      nir_src *coord = nir_tex_get_src(tex, nir_tex_src_coord);
+      const unsigned comps = tex->coord_components - tex->is_array;
+      P(ctx, "kk_minmax_implicit_lod(");
+      src_to_msl(ctx, texhandle);
+      P(ctx, ".calculate_unclamped_lod(");
+      src_to_msl(ctx, nir_tex_get_src(tex, nir_tex_src_sampler_handle));
+      P(ctx, ", ");
+      src_to_msl(ctx, coord);
+      P(ctx, "%s)", comps == nir_src_num_components(*coord) ? ""
+                    : comps == 3                            ? ".xyz"
+                                                            : ".xy");
+      if (bias) {
+         P(ctx, " + ");
+         src_to_msl(ctx, bias);
+      }
+      P(ctx, ", ");
+      src_to_msl(ctx, texhandle);
+      P(ctx, ".get_num_mip_levels(), ");
+      src_to_msl(ctx, nir_tex_get_src(tex, nir_tex_src_minmax_kk));
+      P(ctx, ")");
+   }
+}
+
+/* Calls the emulation of msl_sampler_minmax.c when the sampler has a reduction.
+ * The sample that follows in the braces is for the case that it has none, or
+ * has nothing to reduce. */
+static void
+begin_sampler_minmax(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+{
+   nir_src *state = nir_tex_get_src(tex, nir_tex_src_minmax_kk);
+   nir_src *offset = nir_tex_get_src(tex, nir_tex_src_offset);
+   nir_src *min_lod = nir_tex_get_src(tex, nir_tex_src_min_lod);
+   const unsigned index = tex->def.index;
+
+   P_IND(ctx, "{\n");
+   ctx->indentlevel++;
+   P_IND(ctx, "kk_minmax_");
+   msl_sampler_minmax_name(ctx, tex);
+   P(ctx, " m%u = {};\n", index);
+   P_IND(ctx, "if (");
+   src_to_msl(ctx, state);
+   P(ctx, ".x & %uu)\n", KK_SAMPLER_MINMAX_MODE_MASK);
+   P_IND(ctx, "    m%u = kk_minmax_sample_", index);
+   msl_sampler_minmax_name(ctx, tex);
+   P(ctx, "(");
+   src_to_msl(ctx, nir_tex_get_src(tex, nir_tex_src_texture_handle));
+   P(ctx, ", ");
+   src_to_msl(ctx, nir_tex_get_src(tex, nir_tex_src_sampler_handle));
+   P(ctx, ", ");
+   src_to_msl(ctx, state);
+   P(ctx, ", ");
+   tex_coord_swizzle(ctx, tex);
+   P(ctx, tex->is_array ? ", " : ", 0u, ");
+   if (offset) {
+      src_to_msl(ctx, offset);
+   } else {
+      P(ctx, "int%u(0)", tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3u : 2u);
+   }
+   P(ctx, ", ");
+   sampler_minmax_lod_to_msl(ctx, tex);
+   P(ctx, ", ");
+   if (min_lod) {
+      src_to_msl(ctx, min_lod);
+   } else {
+      P(ctx, "0.0f");
+   }
+   P(ctx, ");\n");
+   P_IND(ctx, "if (m%u.done) {\n", index);
+   P_IND(ctx, "    t%u = m%u.value;\n", index, index);
+   if (tex->is_sparse)
+      P_IND(ctx, "    t%u_c = m%u.code;\n", index, index);
+   P_IND(ctx, "} else {\n");
+   ctx->indentlevel++;
+}
+
+static void
+end_sampler_minmax(struct nir_to_msl_ctx *ctx)
+{
+   ctx->indentlevel--;
+   P_IND(ctx, "}\n");
+   ctx->indentlevel--;
+   P_IND(ctx, "}\n");
+}
+
 static void
 tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
 {
@@ -2299,6 +2415,10 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
    nir_src *sampler = nir_tex_get_src(tex, nir_tex_src_sampler_handle);
    // Projectors have to be lowered away to regular arithmetic
    assert(!nir_tex_get_src(tex, nir_tex_src_projector));
+
+   const bool minmax = nir_tex_get_src(tex, nir_tex_src_minmax_kk);
+   if (minmax)
+      begin_sampler_minmax(ctx, tex);
 
    const char *sp = tex->is_sparse ? "sparse_" : "";
    if (tex->is_sparse) {
@@ -2492,6 +2612,9 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
       P_IND(ctx, "t%d = s%d.value(); t%d_c = s%d.resident() ? 0u : 1u; }\n",
             tex->def.index, tex->def.index, tex->def.index, tex->def.index);
    }
+
+   if (minmax)
+      end_sampler_minmax(ctx);
 }
 
 enum block_ops {
@@ -3170,6 +3293,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
    msl_emit_constant_data(&ctx, shader);
 
    msl_emit_io_blocks(&ctx, shader);
+   msl_emit_sampler_minmax_functions(&ctx, shader);
    if (shader->info.stage == MESA_SHADER_FRAGMENT &&
        shader->info.fs.early_fragment_tests)
       P(&ctx, "[[early_fragment_tests]]\n");

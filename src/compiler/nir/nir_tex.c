@@ -75,6 +75,7 @@ static const char *src_type_names[] = {
    ENUM(lod),
    ENUM(min_lod),
    ENUM(max_lod_kk),
+   ENUM(minmax_kk),
    ENUM(lod_bias_min_agx),
    ENUM(ms_index),
    ENUM(ms_mcs_intel),

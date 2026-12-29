@@ -14,6 +14,7 @@
 
 #include "kosmickrisp/bridge/mtl_format.h"
 #include "kosmickrisp/bridge/mtl_types.h"
+#include "kosmickrisp/compiler/kk_sampler_flags.h"
 #include "kosmickrisp/compiler/msl_language_version.h"
 
 #include "poly/nir/poly_nir.h"
@@ -302,23 +303,9 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
 
 /* Indicates that the sampler should be overridden to clamp to 0 instead of 1 */
 #define KK_TEXTURE_FLAG_CLAMP_TO_0 (1 << 0)
-#define KK_TEXTURE_FLAG_MINMAX_DONE (1 << 1)
 /* Samples the 2D array view of a cube view's faces */
-#define KK_TEXTURE_FLAG_CUBE_AS_ARRAY (1 << 2)
+#define KK_TEXTURE_FLAG_CUBE_AS_ARRAY (1 << 1)
 
-#define KK_SAMPLER_MINMAX_MODE_MASK  0x3
-#define KK_SAMPLER_MINMAX_MIN        0x1
-#define KK_SAMPLER_MINMAX_MAX        0x2
-#define KK_SAMPLER_MINMAX_MIN_LINEAR 0x4
-#define KK_SAMPLER_MINMAX_MAG_LINEAR 0x8
-#define KK_SAMPLER_MINMAX_MIP_LINEAR 0x10
-#define KK_SAMPLER_MINMAX_UNNORMALIZED 0x20
-#define KK_SAMPLER_COMPARE_OP_SHIFT 6
-#define KK_SAMPLER_COMPARE_OP_MASK  0x7
-#define KK_SAMPLER_NON_SEAMLESS_CUBE 0x200
-/* The sampler has KK_LOD_STEP added to its LOD bias and its LOD clamps. The
- * clamps in the descriptor do not have it. */
-#define KK_SAMPLER_ROUNDS_MIPS_UP 0x400
 /* The GPU keeps LODs in steps of this, rounded down */
 #define KK_LOD_STEP (1.0f / 64.0f)
 

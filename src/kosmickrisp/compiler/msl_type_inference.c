@@ -564,6 +564,7 @@ infer_types_from_tex(struct hash_table *types, nir_tex_instr *tex)
          set_type(types, src, TYPE_FLOAT);
          break;
       case nir_tex_src_ms_index:
+      case nir_tex_src_minmax_kk:
          set_type(types, src, TYPE_UINT);
          break;
       case nir_tex_src_ddx:
