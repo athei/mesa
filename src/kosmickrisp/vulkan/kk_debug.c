@@ -12,6 +12,7 @@ const struct debug_named_value debug_flags[] = {
    {"msl", KK_DEBUG_MSL},
    {"force_robustness", KK_DEBUG_FORCE_ROBUSTNESS},
    {"force_icb", KK_DEBUG_FORCE_ICB},
+   {"emulate_minmax", KK_DEBUG_EMULATE_MINMAX},
    {NULL, 0},
 };
 

@@ -8,6 +8,7 @@
 #ifndef KK_PHYSICAL_DEVICE_H
 #define KK_PHYSICAL_DEVICE_H 1
 
+#include "kk_debug.h"
 #include "kk_private.h"
 
 #include "kosmickrisp/bridge/mtl_types.h"
@@ -116,7 +117,7 @@ kk_gpu_supports_depth_bounds(const struct kk_device_info *info)
 static inline bool
 kk_has_native_sampler_minmax(const struct kk_physical_device *pdev)
 {
-   return pdev->info.gpu_apple_family >= 10;
+   return pdev->info.gpu_apple_family >= 10 && !KK_DEBUG(EMULATE_MINMAX);
 }
 
 #endif // KK_PHYSICAL_DEVICE_H

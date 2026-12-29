@@ -15,6 +15,8 @@ enum kk_debug {
    /* Runs every indirect-count draw that can from an indirect command
     * buffer, whatever its maxDrawCount */
    KK_DEBUG_FORCE_ICB = 1ull << 3,
+   /* Emulates min and max samplers also on GPUs that have them */
+   KK_DEBUG_EMULATE_MINMAX = 1ull << 4,
 };
 
 extern enum kk_debug kk_mesa_debug_flags;
