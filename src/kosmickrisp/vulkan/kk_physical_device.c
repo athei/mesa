@@ -1055,10 +1055,10 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
                        sizeof(instance->driver_build_sha));
 
-   /* What else the shaders depend on: the GPU family, macOS, which decides
-    * the MSL version and the workarounds, and the options. Cached shaders
-    * outlive the process and a macOS update, so this takes the build of macOS
-    * and every option, not only those that change shaders today. */
+   /* What else the shaders depend on: the GPU family, the MSL version, which
+    * stands for macOS, and the options, all of them and not only those that
+    * change shaders today. The cache holds MSL, which Metal compiles again
+    * after an update of macOS, so the build of macOS is not part of this. */
    blake3_hash options;
    driComputeOptionsBlake3(&instance->drirc.options, options);
    _mesa_blake3_update(&blake3_ctx, options, sizeof(options));
@@ -1071,9 +1071,8 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    _mesa_blake3_update(&blake3_ctx, &pdev->info.gpu_apple_family,
                        sizeof(pdev->info.gpu_apple_family));
 
-   char os_build[32] = {0};
-   const bool has_os_build = ns_get_os_build(os_build, sizeof(os_build));
-   _mesa_blake3_update(&blake3_ctx, os_build, sizeof(os_build));
+   _mesa_blake3_update(&blake3_ctx, &pdev->info.msl_version,
+                       sizeof(pdev->info.msl_version));
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
@@ -1083,10 +1082,6 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
 
 #ifdef ENABLE_SHADER_CACHE
-   /* Entries from before a macOS update could not be told apart */
-   if (!has_os_build)
-      return;
-
    char renderer[16];
    snprintf(renderer, sizeof(renderer), "kk_apple%u",
             pdev->info.gpu_apple_family);
