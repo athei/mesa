@@ -1724,11 +1724,9 @@ kk_msl_new_library(struct kk_device *device,
 }
 
 static void
-kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
-                  const VkAllocationCallbacks *pAllocator)
+kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
+               const VkAllocationCallbacks *pAllocator)
 {
-   struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
-
    struct kk_pipeline_handles *pipe = &shader->pipeline;
 
    if (shader->info.stage == MESA_SHADER_COMPUTE) {
@@ -1780,6 +1778,23 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
    kk_msl_free(&shader->fs_stats);
 
    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
+}
+
+static void
+kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+                  const VkAllocationCallbacks *pAllocator)
+{
+   struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+
+   /* An application's allocator may only be called from its own calls. The
+    * runtime passes the device's allocator, not NULL. */
+   const PFN_vkFreeFunction default_free = vk_default_allocator()->pfnFree;
+   const bool may_orphan =
+      dev->vk.alloc.pfnFree == default_free &&
+      (pAllocator == NULL || pAllocator->pfnFree == default_free);
+
+   if (kk_compile_queue_remove(dev, &shader->compile, may_orphan))
+      kk_shader_free(dev, shader, pAllocator);
 }
 
 static bool
@@ -2962,6 +2977,22 @@ destroy_vertex:
    return render;
 }
 
+/* What of a graphics pipeline needs no compile, and may be read at once */
+static void
+kk_init_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+{
+   struct kk_pipeline_handles *pipe = &vs->pipeline;
+   const uint32_t stages = vs->info.vs.additional_stages_bits;
+
+   /* The GS compute pass comes on top of the stages before the last */
+   pipe->gfx.pre_render_count =
+      util_bitcount(stages) - 1u +
+      ((stages & BITFIELD_BIT(MESA_SHADER_GEOMETRY)) ? 1u : 0u);
+
+   if (vs->info.vs.has_ds)
+      pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
+}
+
 static VkResult
 kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 {
@@ -2974,8 +3005,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
     * previous stage. This means that any shader before that needs to be a
     * compute pipeline to be launched before the render pipeline. */
    uint32_t stages_bits = vs->info.vs.additional_stages_bits;
-   pipe->gfx.pre_render_count = util_bitcount(stages_bits) - 1u;
-   for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
+   const uint32_t stage_count = util_bitcount(stages_bits) - 1u;
+   for (uint32_t i = 0u; i < stage_count; ++i) {
       uint32_t local_thread_size = vs_stage == MESA_SHADER_TESS_CTRL
                                       ? vs->info.vs.tess_local_thread_size
                                       : KK_POLY_WG_SIZE;
@@ -2994,7 +3025,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
        BITFIELD_BIT(MESA_SHADER_GEOMETRY)) {
       result = kk_compile_compute_pipeline(
          device, &vs->gs_main, KK_POLY_WG_SIZE,
-         &pipe->gfx.pre_render[pipe->gfx.pre_render_count++]);
+         &pipe->gfx.pre_render[stage_count]);
       if (result != VK_SUCCESS)
          return VK_ERROR_INVALID_SHADER_NV;
 
@@ -3014,10 +3045,6 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       }
    }
 
-   if (vs->info.vs.has_ds) {
-      pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
-   }
-
    /* Only draws without a tessellation or geometry stage run from indirect
     * command buffers */
    pipe->gfx.render_icb = !(vs->info.vs.additional_stages_bits &
@@ -3029,6 +3056,60 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       result = VK_ERROR_INVALID_SHADER_NV;
 
    return result;
+}
+
+static void
+kk_shader_compile(struct kk_device *dev, struct kk_compile_job *job)
+{
+   struct kk_shader *shader = container_of(job, struct kk_shader, compile);
+   const struct kk_shader_info *info = &shader->info;
+   const bool compute = info->stage == MESA_SHADER_COMPUTE;
+   VkResult result;
+
+   if (compute) {
+      const struct mtl_size size = info->cs.local_size;
+      result = kk_compile_compute_pipeline(
+         dev, &shader->msl_data[MESA_SHADER_COMPUTE], size.x * size.y * size.z,
+         &shader->pipeline.cs);
+   } else {
+      result = kk_compile_graphics_pipeline(dev, shader);
+   }
+
+   if (result != VK_SUCCESS)
+      mesa_loge("kk: Metal refused the pipeline of %s %016" PRIx64
+                "%s, its %s are left out",
+                compute ? "CS" : "VS", info->name.hash,
+                kk_shader_name_suffix(&info->name),
+                compute ? "dispatches" : "draws");
+}
+
+static void
+kk_shader_destroy_orphan(struct kk_device *dev, struct kk_compile_job *job)
+{
+   kk_shader_free(dev, container_of(job, struct kk_shader, compile), NULL);
+}
+
+/* The last step of creating a compute shader, or a vertex shader with the
+ * texts of its pipeline */
+static void
+kk_shader_queue_compile(struct kk_device *dev, struct kk_shader *shader)
+{
+   if (shader->info.stage != MESA_SHADER_COMPUTE)
+      kk_init_graphics_pipeline(dev, shader);
+
+   shader->compile.run = kk_shader_compile;
+   shader->compile.destroy = kk_shader_destroy_orphan;
+   kk_compile_queue_add(dev, &shader->compile);
+}
+
+bool
+kk_shader_finish_compile(struct kk_device *dev, struct kk_shader *shader)
+{
+   kk_compile_queue_wait(dev, &shader->compile);
+
+   return shader->info.stage == MESA_SHADER_COMPUTE
+             ? shader->pipeline.cs != NULL
+             : shader->pipeline.gfx.render != NULL;
 }
 
 /* Whether the pipeline of vs names a color attachment exactly where the render
@@ -3746,12 +3827,6 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    if (shaders[0]->vk.stage == MESA_SHADER_COMPUTE) {
       struct kk_shader *s = shaders[0];
       s->info.cs.takes_from_queue = takes_from_queue;
-      uint32_t local_size_threads = s->info.cs.local_size.x *
-                                    s->info.cs.local_size.y *
-                                    s->info.cs.local_size.z;
-      result =
-         kk_compile_compute_pipeline(dev, &s->msl_data[MESA_SHADER_COMPUTE],
-                                     local_size_threads, &s->pipeline.cs);
    } else {
       if (empty_fs_index != UINT32_MAX) {
          struct kk_shader *empty = shaders[empty_fs_index];
@@ -3761,7 +3836,6 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
       shaders[0]->info.vs.internal_gs = passthrough_index != UINT32_MAX;
       shaders[0]->info.vs.raster_data |= point_gs;
-      result = kk_compile_graphics_pipeline(dev, shaders[0]);
 
       uint32_t out = 0;
       for (uint32_t i = 0; i < total_shaders; i++) {
@@ -3772,18 +3846,10 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
       }
    }
 
-   if (result != VK_SUCCESS) {
-      for (uint32_t i = 0; i < shader_count; i++) {
-         kk_shader_destroy(&dev->vk, shaders[i], pAllocator);
-      }
+   kk_shader_queue_compile(dev, shaders[0]);
+   memcpy(shaders_out, shaders, shader_count * sizeof(*shaders_out));
 
-      /* Memset the output array */
-      memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
-   } else {
-      memcpy(shaders_out, shaders, shader_count * sizeof(*shaders_out));
-   }
-
-   return result;
+   return VK_SUCCESS;
 }
 
 /* A GS and the VS holding its pipeline also carry the GS compute pass. */
@@ -3927,19 +3993,8 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    /* Not for an entry that was rejected above */
    kk_device_lock_atomic64(dev, shader->info.atomic64_locked);
 
-   if (info.stage == MESA_SHADER_COMPUTE) {
-      uint32_t local_size_threads = shader->info.cs.local_size.x *
-                                    shader->info.cs.local_size.y *
-                                    shader->info.cs.local_size.z;
-      result = kk_compile_compute_pipeline(
-         dev, &shader->msl_data[MESA_SHADER_COMPUTE], local_size_threads,
-         &shader->pipeline.cs);
-   } else if (info.stage == MESA_SHADER_VERTEX) {
-      result = kk_compile_graphics_pipeline(dev, shader);
-   }
-
-   if (result != VK_SUCCESS)
-      goto fail;
+   if (info.stage == MESA_SHADER_COMPUTE || info.stage == MESA_SHADER_VERTEX)
+      kk_shader_queue_compile(dev, shader);
 
    *shader_out = &shader->vk;
 

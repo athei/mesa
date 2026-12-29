@@ -140,7 +140,7 @@ static const char kk_icb_fill_msl[] =
    "}\n";
 
 static mtl_compute_pipeline_state *
-kk_icb_fill_pipeline(struct kk_device *dev)
+kk_icb_new_fill_pipeline(struct kk_device *dev)
 {
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
@@ -159,6 +159,22 @@ kk_icb_fill_pipeline(struct kk_device *dev)
    return pipeline;
 }
 
+static void
+kk_icb_compile_fill(struct kk_device *dev, UNUSED struct kk_compile_job *job)
+{
+   dev->icbs.fill = kk_icb_new_fill_pipeline(dev);
+   if (dev->icbs.fill == NULL)
+      mesa_logw("Cannot compile the indirect command buffer kernel; "
+                "indirect-count draws issue one Metal draw per slot");
+}
+
+mtl_compute_pipeline_state *
+kk_icb_fill_pipeline(struct kk_device *dev)
+{
+   kk_compile_queue_wait(dev, &dev->icbs.compile);
+   return dev->icbs.fill;
+}
+
 /* Like the timestamp entries (kk_query_pool.c), an indirect command buffer
  * is either in the device's free list or in the icbs of exactly one command
  * buffer, which returns it in kk_cmd_release_resources, when it cannot be
@@ -168,10 +184,8 @@ kk_device_init_icbs(struct kk_device *dev)
 {
    simple_mtx_init(&dev->icbs.lock, mtx_plain);
    util_dynarray_init(&dev->icbs.free, NULL);
-   dev->icbs.fill = kk_icb_fill_pipeline(dev);
-   if (dev->icbs.fill == NULL)
-      mesa_logw("Cannot compile the indirect command buffer kernel; "
-                "indirect-count draws issue one Metal draw per slot");
+   dev->icbs.compile.run = kk_icb_compile_fill;
+   kk_compile_queue_add(dev, &dev->icbs.compile);
 }
 
 static void

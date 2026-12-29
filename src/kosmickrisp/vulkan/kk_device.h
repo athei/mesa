@@ -10,6 +10,7 @@
 
 #include "kk_private.h"
 
+#include "kk_compile_queue.h"
 #include "kk_query_table.h"
 #include "kk_queue.h"
 
@@ -86,6 +87,8 @@ struct kk_device {
    mtl_compiler *mtl_compiler_handle;
    uint32_t gpu_core_count;
 
+   struct kk_compile_queue compile_queue;
+
    /* Dispatch table exposed to the user. Required since we need to record all
     * commands due to Metal limitations */
    struct vk_device_dispatch_table exposed_dispatch_table;
@@ -116,6 +119,7 @@ struct kk_device {
       simple_mtx_t lock;
       struct util_dynarray free;
       mtl_compute_pipeline_state *fill;
+      struct kk_compile_job compile;
    } icbs;
 
    /* Track all heaps the user allocated so we can set them all as resident when

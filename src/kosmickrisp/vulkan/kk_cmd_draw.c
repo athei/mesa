@@ -3060,13 +3060,14 @@ kk_can_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    /* The bound pipeline has to support indirect command buffers. Statistics
     * use another pipeline. */
-   if (!dev->icbs.fill || !vs || !cmd->state.gfx.icb_bound ||
+   if (!vs || !cmd->state.gfx.icb_bound ||
        cmd->state.stats.active || kk_stats_fs_counter(cmd))
       return false;
 
    return !cmd->state.shaders[MESA_SHADER_TESS_EVAL] && !kk_gs_info(cmd) &&
           !cmd->state.gfx.render.view_mask &&
-          !mesa_prim_has_adjacency(data->prim) && !requires_unroll(cmd, data);
+          !mesa_prim_has_adjacency(data->prim) &&
+          !requires_unroll(cmd, data) && kk_icb_fill_pipeline(dev);
 }
 
 /* Runs an indirect-count draw from an indirect command buffer. Returns false,
@@ -3420,9 +3421,20 @@ kk_set_draw_state(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
 }
 
+/* False when Metal refused the pipeline, whose draws are left out */
+static bool
+kk_finish_draw_pipeline(struct kk_cmd_buffer *cmd)
+{
+   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+   return !vs || kk_shader_finish_compile(kk_cmd_buffer_device(cmd), vs);
+}
+
 static void
 kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 {
+   if (!kk_finish_draw_pipeline(cmd))
+      return;
+
    kk_flush_gfx_state(cmd);
    kk_set_draw_state(cmd, data);
    kk_draw_flushed(cmd, data, NULL);
@@ -3798,6 +3810,9 @@ kk_cmd_draw_generated(struct kk_cmd_buffer *cmd,
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct kk_descriptor_state *desc = &gfx->descriptors;
    const struct vk_indirect_command_layout *vk = &layout->vk;
+
+   if (!kk_finish_draw_pipeline(cmd))
+      return;
 
    struct libkk_dgc_params params;
    struct kk_dgc_buffers bufs;

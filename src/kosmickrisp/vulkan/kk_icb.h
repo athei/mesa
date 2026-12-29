@@ -54,6 +54,9 @@ struct kk_icb_fill_args {
 void kk_device_init_icbs(struct kk_device *dev);
 void kk_device_finish_icbs(struct kk_device *dev);
 
+/* The kernel that writes the draws, NULL when it does not compile */
+mtl_compute_pipeline_state *kk_icb_fill_pipeline(struct kk_device *dev);
+
 struct kk_icb *kk_cmd_get_icb(struct kk_cmd_buffer *cmd, uint32_t count);
 void kk_icbs_release(struct kk_device *dev, struct util_dynarray *icbs);
 

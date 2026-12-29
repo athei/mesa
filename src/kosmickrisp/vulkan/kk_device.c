@@ -428,6 +428,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (dev->mtl_compiler_handle == NULL)
       goto fail_init;
 
+   kk_compile_queue_init(dev);
+
    /* We need to initialize the device residency set before any bo is created. */
    simple_mtx_init(&dev->residency_set.mutex, mtx_plain);
    dev->residency_set.handle = mtl_new_residency_set(dev->mtl_handle);
@@ -518,6 +520,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    return VK_SUCCESS;
 
 fail_atomic64:
+   kk_compile_queue_stop(dev);
    simple_mtx_destroy(&dev->atomic64.lock);
    kk_destroy_bo(dev, dev->atomic64.bo);
 fail_sparse_spare:
@@ -541,6 +544,7 @@ fail_vab_memory:
    mtl_release(dev->residency_set.handle);
    simple_mtx_destroy(&dev->residency_set.mutex);
 fail_compiler:
+   kk_compile_queue_finish(dev);
    kk_release_compiler(dev);
 fail_init:
    kk_device_finish_timestamps(dev);
@@ -569,6 +573,10 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * until the work ends or the process exits. */
    if (dev->has_queue)
       kk_queue_wait_for_idle(&dev->queue);
+
+   /* Before anything the compiles use. Pipelines destroyed below are no
+    * longer compiled. */
+   kk_compile_queue_stop(dev);
 
    /* Meta first since it may destroy Vulkan objects */
    kk_device_finish_meta(dev);
@@ -600,6 +608,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    mtl_release(dev->residency_set.handle);
    simple_mtx_destroy(&dev->residency_set.mutex);
 
+   kk_compile_queue_finish(dev);
    kk_release_compiler(dev);
 
    vk_device_finish(&dev->vk);

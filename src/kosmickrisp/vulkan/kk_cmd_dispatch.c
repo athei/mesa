@@ -31,6 +31,14 @@
 #define KK_QUEUE_INDIRECT_MIN_PARTS 8u
 #define KK_QUEUE_INDIRECT_MAX_PARTS 64u
 
+/* False when Metal refused the pipeline, whose dispatches are left out */
+static bool
+kk_finish_dispatch_pipeline(struct kk_cmd_buffer *cmd)
+{
+   return kk_shader_finish_compile(kk_cmd_buffer_device(cmd),
+                                   cmd->state.shaders[MESA_SHADER_COMPUTE]);
+}
+
 static void
 kk_flush_compute_state(struct kk_cmd_buffer *cmd)
 {
@@ -205,6 +213,9 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
 
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
+   if (!kk_finish_dispatch_pipeline(cmd))
+      return;
+
    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
    desc->root_dirty |= desc->root.cs.base_group[0] != baseGroupX;
    desc->root_dirty |= desc->root.cs.base_group[1] != baseGroupY;
@@ -256,6 +267,9 @@ kk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
+   if (!kk_finish_dispatch_pipeline(cmd))
+      return;
+
    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
    desc->root_dirty |= desc->root.cs.base_group[0] != 0;
    desc->root_dirty |= desc->root.cs.base_group[1] != 0;
@@ -296,7 +310,8 @@ kk_cmd_dispatch_generated(struct kk_cmd_buffer *cmd,
    struct libkk_dgc_params params;
    struct kk_dgc_buffers bufs;
 
-   if (!kk_dgc_prepare(cmd, layout, info, &params, &bufs))
+   if (!kk_finish_dispatch_pipeline(cmd) ||
+       !kk_dgc_prepare(cmd, layout, info, &params, &bufs))
       return;
 
    for (uint32_t i = 0; i < 3; i++) {

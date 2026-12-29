@@ -67,6 +67,8 @@ kk_files = files(
   'kk_cmd_meta.c',
   'kk_cmd_pool.h',
   'kk_cmd_pool.c',
+  'kk_compile_queue.h',
+  'kk_compile_queue.c',
   'kk_debug.h',
   'kk_debug.c',
   'kk_descriptor_set_layout.h',

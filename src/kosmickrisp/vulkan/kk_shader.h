@@ -8,6 +8,7 @@
 #ifndef KK_SHADER_H
 #define KK_SHADER_H 1
 
+#include "kk_compile_queue.h"
 #include "kk_device_memory.h"
 #include "kk_private.h"
 
@@ -212,6 +213,9 @@ struct msl_compile_data {
 struct kk_shader {
    struct vk_shader vk;
 
+   /* Makes the Metal pipelines of a vertex or compute shader. Nothing reads
+    * them before kk_shader_finish_compile(). */
+   struct kk_compile_job compile;
    struct kk_pipeline_handles pipeline;
    struct kk_shader_info info;
    struct msl_compile_data msl_data[MESA_SHADER_STAGES];
@@ -241,6 +245,10 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
       UNREACHABLE("Invalid robust buffer access behavior");
    }
 }
+
+/* Waits until the pipelines of the shader are compiled. False when Metal
+ * refused one, and then nothing may draw or dispatch with it. */
+bool kk_shader_finish_compile(struct kk_device *dev, struct kk_shader *shader);
 
 bool
 kk_nir_lower_descriptors(nir_shader *nir,
