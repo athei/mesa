@@ -513,11 +513,29 @@ msl_replace_load_sample_mask_in_for_static_sample_mask(
    return true;
 }
 
+static bool
+mask_sample_mask_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_SAMPLE_MASK)
+      return false;
+
+   const uint32_t sample_mask = *(const uint32_t *)data;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[0],
+                   nir_iand_imm(b, intr->src[0].ssa, sample_mask));
+   return true;
+}
+
 bool
 msl_lower_static_sample_mask(nir_shader *nir, uint32_t sample_mask)
 {
    /* Only support vertex for now */
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
+
+   /* A store of the shader replaces the one below */
+   nir_shader_intrinsics_pass(nir, mask_sample_mask_output,
+                              nir_metadata_control_flow, &sample_mask);
 
    /* Embed sample mask */
    nir_function_impl *entrypoint = nir_shader_get_entrypoint(nir);
