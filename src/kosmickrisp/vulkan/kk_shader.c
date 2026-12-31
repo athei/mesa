@@ -1187,6 +1187,11 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
    if (state->ms && (~state->ms->sample_mask &
                      BITFIELD_MASK(state->ms->rasterization_samples))) {
 
+      /* For kk_nir_count_fs_invocations(), which cannot tell the reads of the
+       * coverage below from those of the shader. */
+      if (multisampled)
+         kk_nir_use_tested_coverage(nir);
+
       /* Also what other passes add later: the cull distances, see
        * msl_nir_lower_clip_cull_distance(), and stippled lines */
       const bool discards =
@@ -2150,9 +2155,14 @@ kk_nir_lower_vertex_id_zero_base(struct nir_shader *nir)
 }
 
 /* Counts the runs that Direct3D has: one for a pixel, or one for each covered
- * sample with <per_sample>, without the samples that are not in the sample mask.
- * Metal runs the function once for each covered sample either way, since the
- * count writes memory, and has no sample mask. */
+ * sample with <per_sample>, without the samples that are not in the sample
+ * mask. Metal runs the function once for each covered sample either way, since
+ * the count writes memory, and has no sample mask.
+ *
+ * With early tests the SIMD-group of a sample also has threads whose pixel only
+ * covers other samples. simd_is_helper_thread() is false for them. They would
+ * count, and when simd_is_first() chooses one, Metal drops its atomic, and with
+ * it the runs of the whole group. */
 static void
 kk_nir_count_fs_invocations(nir_shader *nir,
                             const struct vk_multisample_state *ms,
@@ -2172,9 +2182,14 @@ kk_nir_count_fs_invocations(nir_shader *nir,
       nir->info.fs.early_fragment_tests = true;
 
    const bool counts_pixels = multisampled && !per_sample;
-   /* Or a pixel whose first covered sample fails the test does not count */
-   if (counts_pixels)
+   /* Or a pixel whose first covered sample fails the test does not count, and a
+    * sample that fails it does */
+   if (multisampled)
       kk_nir_use_tested_coverage(nir);
+   /* Without that coverage no thread can count for the others. */
+   const bool counts_groups = !multisampled ||
+                              !nir->info.fs.early_fragment_tests ||
+                              nir->info.fs.post_depth_coverage;
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
 
@@ -2188,9 +2203,12 @@ kk_nir_count_fs_invocations(nir_shader *nir,
    nir_def *counts = nir_inot(&b, nir_load_helper_invocation(&b, 1));
    if (counts_pixels) {
       counts = nir_iand(&b, counts, kk_nir_is_first_sample(&b, sample_mask));
-   } else if (sample_mask != samples) {
+   } else if (multisampled || sample_mask != samples) {
+      nir_def *covered =
+         nir_iand_imm(&b, nir_load_sample_mask_in(&b), sample_mask);
       nir_def *bit = nir_ishl(&b, nir_imm_int(&b, 1), nir_load_sample_id(&b));
-      counts = nir_iand(&b, counts, nir_test_mask(&b, bit, sample_mask));
+      nir_def *runs = nir_ine_imm(&b, nir_iand(&b, covered, bit), 0);
+      counts = nir_iand(&b, counts, runs);
    }
    nir_push_if(&b, counts);
    {
@@ -2198,8 +2216,10 @@ kk_nir_count_fs_invocations(nir_shader *nir,
       /* See kk_nir_lower_sample_subgroups() */
       if (multisampled)
          run = nir_iadd(&b, run, kk_nir_load_sample_zero(&b));
-      nir_def *count = nir_reduce(&b, run, .reduction_op = nir_op_iadd);
-      nir_push_if(&b, nir_elect(&b, 1));
+      nir_def *count = run;
+      if (counts_groups)
+         count = nir_reduce(&b, run, .reduction_op = nir_op_iadd);
+      nir_push_if(&b, counts_groups ? nir_elect(&b, 1) : nir_imm_true(&b));
       {
          nir_def *old = nir_global_atomic(&b, 32, counter, count,
                                           .atomic_op = nir_atomic_op_iadd);
