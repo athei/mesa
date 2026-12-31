@@ -1083,9 +1083,30 @@ struct kk_fs_runs {
    bool per_sample;
 };
 
+/* Metal has no sample mask for a pipeline: it also runs the function for the
+ * samples that the mask leaves out. Vulkan and Direct3D test the mask before
+ * the shader, which then has no such run. The quad of a run has the same sample
+ * in all threads, so none of them computes a derivative with one left out. */
+static bool
+kk_nir_skip_masked_samples(nir_shader *nir, uint32_t sample_mask)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *bit = nir_ishl(&b, nir_imm_int(&b, 1), nir_load_sample_id(&b));
+   nir_push_if(&b, nir_test_mask(&b, bit, sample_mask));
+   nir_cf_reinsert(&body, b.cursor);
+   nir_pop_if(&b, NULL);
+
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
 static void
 kk_lower_fs(struct kk_device *dev, nir_shader *nir,
-            const struct vk_graphics_pipeline_state *state,
+            const struct vk_graphics_pipeline_state *state, bool culls,
             struct kk_fs_runs *runs)
 {
    const bool may_wait_for_own_write = runs->may_wait_for_own_write;
@@ -1166,18 +1187,32 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
    if (state->ms && (~state->ms->sample_mask &
                      BITFIELD_MASK(state->ms->rasterization_samples))) {
 
-      /* KK_WORKAROUND_7 */
-      if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(7))) {
-         if (!nir->info.fs.early_fragment_tests) {
-            nir_function_impl *entrypoint = nir_shader_get_entrypoint(nir);
-            nir_builder b = nir_builder_at(nir_after_impl(entrypoint));
+      /* Also what other passes add later: the cull distances, see
+       * msl_nir_lower_clip_cull_distance(), and stippled lines */
+      const bool discards =
+         nir->info.fs.uses_discard || culls ||
+         (state->ms->alpha_to_coverage_enable && !metal_atoc) ||
+         (state->rs && state->rs->line.stipple.enable);
 
-            nir_def *sample_id = nir_load_sample_id(&b);
-            nir_def *sample_bit = nir_ishl(&b, nir_imm_int(&b, 1), sample_id);
-            nir_def *sample_mask_bit =
-               nir_iand(&b, nir_load_sample_mask_in(&b), sample_bit);
-            nir_discard_if(&b, nir_ieq_imm(&b, sample_mask_bit, 0u));
-         }
+      /* Only a write to memory shows the runs, and with one Metal has a run for
+       * each covered sample. kk_nir_lower_pixel_writes() already picks one of
+       * them for the other shaders. The coverage and the discard below stay
+       * outside, for the runs that are skipped too. */
+      if (nir->info.writes_memory &&
+          (!multisampled || runs->per_sample || may_wait_for_own_write))
+         NIR_PASS(_, nir, kk_nir_skip_masked_samples, state->ms->sample_mask);
+
+      /* KK_WORKAROUND_7 */
+      if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(7)) &&
+          (!nir->info.fs.early_fragment_tests || discards)) {
+         nir_function_impl *entrypoint = nir_shader_get_entrypoint(nir);
+         nir_builder b = nir_builder_at(nir_after_impl(entrypoint));
+
+         nir_def *sample_id = nir_load_sample_id(&b);
+         nir_def *sample_bit = nir_ishl(&b, nir_imm_int(&b, 1), sample_id);
+         nir_def *sample_mask_bit =
+            nir_iand(&b, nir_load_sample_mask_in(&b), sample_bit);
+         nir_discard_if(&b, nir_ieq_imm(&b, sample_mask_bit, 0u));
       }
       NIR_PASS(_, nir, msl_lower_static_sample_mask, state->ms->sample_mask);
       if (partial_mask)
@@ -1418,10 +1453,11 @@ kk_lower_buffer_io(nir_shader *nir, nir_address_format ssbo_format,
    return progress;
 }
 
-/* Returns how a fragment shader runs. */
+/* Returns how a fragment shader runs. <culls> when a stage before it writes
+ * cull distances. */
 static struct kk_fs_runs
 kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
-             const struct vk_pipeline_robustness_state *rs,
+             bool culls, const struct vk_pipeline_robustness_state *rs,
              uint32_t set_layout_count,
              struct vk_descriptor_set_layout *const *set_layouts,
              const struct vk_graphics_pipeline_state *state,
@@ -1557,7 +1593,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
             : state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
       kk_lower_hw_vs(dev, nir, state, is_point);
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      kk_lower_fs(dev, nir, state, &runs);
+      kk_lower_fs(dev, nir, state, culls, &runs);
    }
 
    /* Before the passes that clone texture instructions, so they handle both
@@ -2569,7 +2605,8 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
       .null_uniform_buffer_descriptor = false,
       .null_storage_buffer_descriptor = false,
    };
-   kk_lower_nir(dev, nir, false, &no_robustness, 0u, NULL, state, features);
+   kk_lower_nir(dev, nir, false, false, &no_robustness, 0u, NULL, state,
+                features);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    return nir;
@@ -3656,6 +3693,9 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
    struct kk_fs_runs fs_runs = {0};
    bool takes_from_queue = false;
+   /* The graphics stages of a pipeline are compiled and hashed together, the
+    * fragment shader last. */
+   bool culls = false;
    for (uint32_t i = 0u; i < shader_count; ++i) {
       const struct vk_shader_compile_info *info = &infos[i];
       nir_shader *nir = info->nir;
@@ -3670,8 +3710,9 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
       if (nir->info.stage == MESA_SHADER_COMPUTE)
          takes_from_queue = kk_nir_takes_from_queue(nir);
       const struct kk_fs_runs runs = kk_lower_nir(
-         dev, nir, emulated_stage, info->robustness, info->set_layout_count,
-         info->set_layouts, state, features);
+         dev, nir, emulated_stage, culls, info->robustness,
+         info->set_layout_count, info->set_layouts, state, features);
+      culls |= nir->info.cull_distance_array_size > 0;
       if (nir->info.stage == MESA_SHADER_FRAGMENT)
          fs_runs = runs;
 

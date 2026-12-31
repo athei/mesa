@@ -394,7 +394,9 @@ lower_retried_swap(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * bounded loads in the loop, as measured, but no document promises that.
  *
  * Run after the passes that change what the shader reads as its coverage: a
- * sample that only the sample mask leaves out has a run that writes. */
+ * sample that only the sample mask leaves out can still have a run, in which
+ * Metal does the atomics. They leave the memory as it is, see
+ * kk_nir_lower_pixel_writes(). */
 bool
 kk_nir_lower_retried_swaps(nir_shader *nir)
 {
