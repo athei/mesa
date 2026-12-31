@@ -1791,13 +1791,12 @@ kk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 }
 
 static enum mtl_store_action
-kk_get_attachment_store_op(const struct kk_attachment *attachment,
-                           bool force_store,
-                           bool rendering_to_whole_framebuffer,
-                           VkImageAspectFlags aspect)
+kk_get_attachment_store_op(const struct kk_rendering_state *render,
+                           const struct kk_attachment *attachment,
+                           bool force_store, VkImageAspectFlags aspect)
 {
-   bool renderpass_resolve = kk_attachment_do_renderpass_resolve(
-      attachment, rendering_to_whole_framebuffer, aspect);
+   bool renderpass_resolve =
+      kk_attachment_do_renderpass_resolve(render, attachment, aspect);
    force_store |=
       attachment->resolve_mode != VK_RESOLVE_MODE_NONE && !renderpass_resolve;
 
@@ -1820,8 +1819,10 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
    return store_action;
 }
 
+/* <pass_goes_on> when the pass is not over with the open encoder: the next one
+ * loads what this one stores. */
 void
-kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool pass_goes_on)
 {
    if (!cmd->metal.render)
       return;
@@ -1829,16 +1830,16 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
    struct kk_rendering_state *render = &cmd->state.gfx.render;
    mtl_render_encoder *encoder = cs_get_render(cmd);
 
-   force_store |= render->force_attachment_store;
+   const bool force_store = pass_goes_on || render->force_attachment_store;
 
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       uint32_t logical_index = cmd->state.gfx.render.color_map[i];
 
       if (render->color_att[i].iview &&
           logical_index != MESA_VK_ATTACHMENT_UNUSED) {
-         enum mtl_store_action store_action = kk_get_attachment_store_op(
-            &render->color_att[i], force_store,
-            render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_COLOR_BIT);
+         enum mtl_store_action store_action =
+            kk_get_attachment_store_op(render, &render->color_att[i],
+                                       force_store, VK_IMAGE_ASPECT_COLOR_BIT);
 
          mtl_render_set_color_store_action(encoder, store_action,
                                            logical_index);
@@ -1848,13 +1849,12 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
    enum mtl_store_action stencil_store_action = MTL_STORE_ACTION_UNKNOWN;
    if (render->depth_att.iview) {
       depth_store_action = kk_get_attachment_store_op(
-         &render->depth_att, force_store,
-         render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_DEPTH_BIT);
+         render, &render->depth_att, force_store, VK_IMAGE_ASPECT_DEPTH_BIT);
    }
    if (render->stencil_att.iview) {
-      stencil_store_action = kk_get_attachment_store_op(
-         &render->stencil_att, force_store,
-         render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_STENCIL_BIT);
+      stencil_store_action =
+         kk_get_attachment_store_op(render, &render->stencil_att, force_store,
+                                    VK_IMAGE_ASPECT_STENCIL_BIT);
    }
    bool ds_resolve_dont_care =
       depth_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE ||
@@ -1881,10 +1881,13 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
 
       mtl_render_set_stencil_store_action(encoder, stencil_store_action);
    }
+
+   render->loads_attachments |= pass_goes_on;
 }
 
-/* KK_WORKAROUND_29 */
-static bool
+/* KK_WORKAROUND_29: whether an encoder that loads attachments must not resolve
+ * this one. */
+bool
 kk_attachment_needs_shader_resolve(const struct kk_attachment *attachment)
 {
    const struct vk_image_view *iview = &attachment->iview->vk;
@@ -1897,18 +1900,22 @@ kk_attachment_needs_shader_resolve(const struct kk_attachment *attachment)
 }
 
 bool
-kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
-                                    bool rendering_to_whole_framebuffer,
+kk_attachment_do_renderpass_resolve(const struct kk_rendering_state *render,
+                                    const struct kk_attachment *attachment,
                                     VkImageAspectFlags aspect)
 {
-   if (!rendering_to_whole_framebuffer)
+   if (!render->rendering_to_whole_framebuffer)
       return false;
 
    if (attachment->resolve_mode == VK_RESOLVE_MODE_NONE ||
        !attachment->resolve_iview || !attachment->iview)
       return false;
 
-   if (kk_attachment_needs_shader_resolve(attachment))
+   /* The pass that resumes a suspended one loads what that has stored, and
+    * resolves it again. */
+   if ((render->loads_attachments ||
+        (render->flags & VK_RENDERING_SUSPENDING_BIT)) &&
+       kk_attachment_needs_shader_resolve(attachment))
       return false;
 
    /* There appears to be a synchronization bug in Metal.

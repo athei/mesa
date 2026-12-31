@@ -168,6 +168,9 @@ struct kk_rendering_state {
    VkSampleLocationEXT sample_locations[KK_MAX_SAMPLES];
    bool force_attachment_store;
    bool rendering_to_whole_framebuffer;
+   /* The open encoder of the pass loads an attachment, or the next one does
+    * when none is open. */
+   bool loads_attachments;
    /* The pass began at vkCmdBeginCustomResolveEXT. */
    bool custom_resolve;
 };
@@ -661,11 +664,14 @@ uint64_t kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 void kk_cmd_buffer_flush_push_descriptors(struct kk_cmd_buffer *cmd,
                                           struct kk_descriptor_state *desc);
 
-void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store);
+void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd,
+                                   bool pass_goes_on);
 
-bool kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
-                                         bool rendering_to_whole_framebuffer,
-                                         VkImageAspectFlags aspect);
+bool kk_attachment_needs_shader_resolve(const struct kk_attachment *attachment);
+
+bool kk_attachment_do_renderpass_resolve(
+   const struct kk_rendering_state *render,
+   const struct kk_attachment *attachment, VkImageAspectFlags aspect);
 
 enum kk_grid_mode {
    KK_GRID_DIRECT = 0u,

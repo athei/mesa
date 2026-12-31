@@ -120,6 +120,39 @@ kk_clear_common_attachment_description(
    mtl_render_pass_attachment_descriptor_set_resolve_texture(descriptor, NULL);
 }
 
+static enum mtl_load_action
+kk_get_attachment_load_action(const struct kk_attachment *info, bool force_load)
+{
+   /* STORE_OP_NONE behaves like DONT_CARE if there are writes
+    * (CLEAR or DONT_CARE are writes).
+    * If there are no writes, we need to preserve the contents. */
+   force_load |= (info->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                  info->load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+                 info->store_op == VK_ATTACHMENT_STORE_OP_NONE;
+
+   return force_load ? MTL_LOAD_ACTION_LOAD
+                     : vk_attachment_load_op_to_mtl_load_action(info->load_op);
+}
+
+static bool
+kk_loads_attachments(const struct kk_rendering_state *render, bool force_load)
+{
+   const struct kk_attachment *atts[KK_MAX_RTS + 2u];
+   uint32_t att_count = 0u;
+
+   for (uint32_t i = 0u; i < render->color_att_count; i++)
+      atts[att_count++] = &render->color_att[i];
+   atts[att_count++] = &render->depth_att;
+   atts[att_count++] = &render->stencil_att;
+
+   for (uint32_t i = 0u; i < att_count; i++) {
+      if (atts[i]->iview && kk_get_attachment_load_action(
+                               atts[i], force_load) == MTL_LOAD_ACTION_LOAD)
+         return true;
+   }
+   return false;
+}
+
 static void
 kk_fill_common_attachment_description(
    mtl_render_pass_attachment_descriptor *descriptor,
@@ -146,20 +179,8 @@ kk_fill_common_attachment_description(
    mtl_render_pass_attachment_descriptor_set_depth_plane(
       descriptor, depth_plane ? iview->vk.base_array_layer : 0u);
 
-   /* STORE_OP_NONE behaves like DONT_CARE if there are writes
-    * (CLEAR or DONT_CARE are writes).
-    * If there are no writes, we need to preserve the contents. */
-   force_attachment_load |= (info->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
-                             info->load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
-                            info->store_op == VK_ATTACHMENT_STORE_OP_NONE;
-
-   enum mtl_load_action load_action =
-      force_attachment_load
-         ? MTL_LOAD_ACTION_LOAD
-         : vk_attachment_load_op_to_mtl_load_action(info->load_op);
-
-   mtl_render_pass_attachment_descriptor_set_load_action(descriptor,
-                                                         load_action);
+   mtl_render_pass_attachment_descriptor_set_load_action(
+      descriptor, kk_get_attachment_load_action(info, force_attachment_load));
    mtl_render_pass_attachment_descriptor_set_store_action(
       descriptor, MTL_STORE_ACTION_UNKNOWN);
 
@@ -174,6 +195,20 @@ kk_fill_common_attachment_description(
             descriptor, info->resolve_iview->vk.base_array_layer);
       }
    }
+}
+
+/* For the encoders the pass goes on in: they load the attachment, and leave out
+ * a resolve that an encoder with loads must not do. */
+static void
+kk_continue_attachment_description(
+   mtl_render_pass_attachment_descriptor *descriptor,
+   const struct kk_attachment *info)
+{
+   mtl_render_pass_attachment_descriptor_set_load_action(descriptor,
+                                                         MTL_LOAD_ACTION_LOAD);
+   if (kk_attachment_needs_shader_resolve(info))
+      mtl_render_pass_attachment_descriptor_set_resolve_texture(descriptor,
+                                                                NULL);
 }
 
 static struct mtl_clear_color
@@ -214,8 +249,7 @@ static void
 kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
                          struct kk_rendering_state *render,
                          const struct vk_dynamic_graphics_state *dyn,
-                         bool force_attachment_load,
-                         bool rendering_to_whole_framebuffer)
+                         bool force_attachment_load)
 {
    for (uint32_t i = 0; i < ARRAY_SIZE(render->color_att); i++) {
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
@@ -245,8 +279,7 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
       render->samples = MAX2(render->samples, image->vk.samples);
 
       bool renderpass_resolve = kk_attachment_do_renderpass_resolve(
-         &render->color_att[i], rendering_to_whole_framebuffer,
-         VK_IMAGE_ASPECT_COLOR_BIT);
+         render, &render->color_att[i], VK_IMAGE_ASPECT_COLOR_BIT);
 
       kk_fill_common_attachment_description(attachment_descriptor, color_att,
                                             force_attachment_load,
@@ -393,8 +426,11 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    render->force_attachment_store =
       !is_whole_framebuffer || (render->flags & VK_RENDERING_SUSPENDING_BIT);
 
-   kk_set_color_attachments(pass_descriptor, render, dyn, force_attachment_load,
-                            is_whole_framebuffer);
+   render->loads_attachments =
+      kk_loads_attachments(render, force_attachment_load);
+
+   kk_set_color_attachments(pass_descriptor, render, dyn,
+                            force_attachment_load);
 
    if (render->depth_att.iview) {
       const struct kk_image_view *iview = render->depth_att.iview;
@@ -403,7 +439,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->samples = image->vk.samples;
 
       bool renderpass_resolve = kk_attachment_do_renderpass_resolve(
-         &render->depth_att, is_whole_framebuffer, VK_IMAGE_ASPECT_DEPTH_BIT);
+         render, &render->depth_att, VK_IMAGE_ASPECT_DEPTH_BIT);
 
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_depth_attachment(pass_descriptor);
@@ -439,8 +475,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->samples = image->vk.samples;
 
       bool renderpass_resolve = kk_attachment_do_renderpass_resolve(
-         &render->stencil_att, is_whole_framebuffer,
-         VK_IMAGE_ASPECT_STENCIL_BIT);
+         render, &render->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT);
 
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_stencil_attachment(pass_descriptor);
@@ -480,20 +515,20 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          continue;
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
-      mtl_render_pass_attachment_descriptor_set_load_action(
-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+      kk_continue_attachment_description(attachment_descriptor,
+                                         &render->color_att[i]);
    }
    if (render->depth_att.iview) {
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_depth_attachment(pass_descriptor);
-      mtl_render_pass_attachment_descriptor_set_load_action(
-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+      kk_continue_attachment_description(attachment_descriptor,
+                                         &render->depth_att);
    }
    if (render->stencil_att.iview) {
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_stencil_attachment(pass_descriptor);
-      mtl_render_pass_attachment_descriptor_set_load_action(
-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+      kk_continue_attachment_description(attachment_descriptor,
+                                         &render->stencil_att);
    }
    cmd->state.gfx.need_to_start_render_pass = no_framebuffer;
 
@@ -570,9 +605,8 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       bool attachment_meta_resolve =
          render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE &&
-         !kk_attachment_do_renderpass_resolve(
-            &render->color_att[i], render->rendering_to_whole_framebuffer,
-            VK_IMAGE_ASPECT_COLOR_BIT);
+         !kk_attachment_do_renderpass_resolve(render, &render->color_att[i],
+                                              VK_IMAGE_ASPECT_COLOR_BIT);
       need_meta_resolve |= attachment_meta_resolve;
 
       vk_color_att_flags[i] = (VkRenderingAttachmentFlagsInfoKHR){
@@ -597,9 +631,8 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    bool depth_meta_resolve =
       render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE &&
-      !kk_attachment_do_renderpass_resolve(
-         &render->depth_att, render->rendering_to_whole_framebuffer,
-         VK_IMAGE_ASPECT_DEPTH_BIT);
+      !kk_attachment_do_renderpass_resolve(render, &render->depth_att,
+                                           VK_IMAGE_ASPECT_DEPTH_BIT);
    need_meta_resolve |= depth_meta_resolve;
 
    const VkRenderingAttachmentFlagsInfoKHR vk_depth_att_flags = {
@@ -622,9 +655,8 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    bool stencil_meta_resolve =
       render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE &&
-      !kk_attachment_do_renderpass_resolve(
-         &render->stencil_att, render->rendering_to_whole_framebuffer,
-         VK_IMAGE_ASPECT_STENCIL_BIT);
+      !kk_attachment_do_renderpass_resolve(render, &render->stencil_att,
+                                           VK_IMAGE_ASPECT_STENCIL_BIT);
    need_meta_resolve |= stencil_meta_resolve;
 
    const VkRenderingAttachmentFlagsInfoKHR vk_stencil_att_flags = {
@@ -1108,9 +1140,8 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
          /* Apply the store ops before the new color map is stored. */
          kk_apply_attachment_store_ops(cmd, true);
 
-         kk_set_color_attachments(
-            cmd->state.gfx.render_pass_descriptor, render, dyn, true,
-            cmd->state.gfx.render.rendering_to_whole_framebuffer);
+         kk_set_color_attachments(cmd->state.gfx.render_pass_descriptor, render,
+                                  dyn, true);
          needs_restart = true;
          color_attachment_map_changed = true;
       }

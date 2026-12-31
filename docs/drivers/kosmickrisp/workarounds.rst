@@ -52,8 +52,8 @@ Workarounds
 KK_WORKAROUND_29
 ----------------
 | macOS version: 27.3.1
-| Metal ticket: Unreported
-| Metal ticket status:
+| Metal ticket: FB26139505
+| Metal ticket status: Waiting resolution
 | CTS test failure: ``dEQP-VK.pipeline.monolithic.multisample.misc.dynamic_rendering.multi_renderpass.r8g8b8a8_unorm_r16g16b16a16_sfloat_r32g32b32a32_uint_d16_unorm.random_160``, about 1 of 40 runs, and ``random_180`` of the same group
 | Comments:
 
@@ -73,21 +73,40 @@ Pass                                               Wrong
 8 samples, resolves two attachments, stores others 54 of 63159
 8 samples, resolves two attachments, stores none   0 of 52625
 8 samples, only stores, a later one resolves       0 of 45851
+8 samples, clears them, stores and resolves        0 of 247031
 ================================================== ==============
 
-The attachments are cleared in passes of their own there. A pass that clears them
-itself gave no wrong round. Barriers between the passes do not help, whatever
-their stages and visibility. A new command buffer between them makes it rarer.
+The attachments are cleared in passes of their own there, but for the last row.
+The load action DontCare leaves the content undefined, so these rounds compare
+what the pass resolves with what a later one resolves from the stored samples:
 
-So attachments with 8 samples are never resolved by the render pass, but by a
-shader after it. That includes those the application clears or does not store:
-the pass can be split later, and then has to store and load them. Metal does not
-allow a pass with a resolve texture to only store.
+================================================== ==============
+Load actions of a pass, 8 samples                  Wrong
+================================================== ==============
+Load                                               344 of 87141
+Load for one color, DontCare for the rest          13 of 57828
+DontCare                                           0 of 102041
+Clear                                              0 of 65175
+================================================== ==============
+
+Barriers between the passes do not help, whatever their stages and visibility. A
+new command buffer between them makes it rarer.
+
+So a Metal render pass that loads an attachment resolves none with 8 samples. A
+shader does that after the pass. DontCare loads nothing, which
+``VK_ATTACHMENT_LOAD_OP_NONE`` also becomes if the attachment is stored. The
+driver decides it for each Metal pass: when it splits a render pass, the parts
+after the first load what the one before has stored, also if the application
+clears the attachments. The first part resolves even then, as Metal does not
+allow a pass with a resolve texture to only store, and the shader does it again
+at the end. A suspended render pass leaves the resolve to the one that resumes
+it, which loads the attachments.
 
 ``MESA_KK_DISABLE_WORKAROUNDS=29`` turns it off.
 
 | Log:
-| 2026-12-26: Workaround implemented
+| 2026-12-26: Workaround implemented and reported to Apple
+| 2026-12-31: Left out for passes that load nothing
 
 KK_WORKAROUND_28
 ----------------
