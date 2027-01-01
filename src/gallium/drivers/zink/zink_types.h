@@ -690,6 +690,9 @@ struct zink_batch_state {
    VkDeviceSize resource_size;
 
    bool is_device_lost;
+   bool new_pipelines; //the cmdbufs are the first to use some pipelines, which may still compile
+   bool ended; //cmdbuf and reordered_cmdbuf were ended before the submit job
+   bool end_failed;
    /* these flags correspond to the matching cmdbufs */
    bool has_work;
    bool has_reordered_work;
@@ -1278,6 +1281,7 @@ struct zink_compute_program {
    simple_mtx_t cache_lock; //extra lock because threads are insane and sand was not meant to think
 
    VkPipeline base_pipeline;
+   bool new_pipeline; //created since the last dispatch
 };
 
 
@@ -1737,6 +1741,7 @@ struct zink_screen {
       bool can_do_invalid_linear_modifier;
       bool inconsistent_interpolation;
       bool can_2d_view_sparse;
+      bool end_waits_for_compiles; //vkEndCommandBuffer can wait for the pipelines of the cmdbuf
       bool general_depth_layout;
       bool general_layout;
       /* render passes per batch before a flush, UINT32_MAX means no limit */

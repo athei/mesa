@@ -1752,6 +1752,11 @@ zink_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
    if (unlikely(pipeline == VK_NULL_HANDLE))
       return;
 
+   if (ctx->curr_compute->new_pipeline) {
+      ctx->curr_compute->new_pipeline = false;
+      bs->new_pipelines = true;
+   }
+
    bool pipeline_changed = prev_pipeline != pipeline;
    if (pipeline_changed || BATCH_CHANGED)
       VKCTX(CmdBindPipeline)(bs->cmdbuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);

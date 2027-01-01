@@ -678,6 +678,72 @@ typedef enum {
 /* most waits or signals a flush can have and still be merged into one VkSubmitInfo */
 #define ZINK_MAX_MERGED_SEMAPHORES 16
 
+/* makes the transfer writes of a batch visible to the host, from its last cmdbuf */
+static void
+sync_host_reads(struct zink_screen *screen, struct zink_batch_state *bs, VkCommandBuffer cmdbuf)
+{
+   if (bs->is_video)
+      return;
+   VkMemoryBarrier mb;
+   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+   mb.pNext = NULL;
+   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+   VKSCR(CmdPipelineBarrier)(cmdbuf,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+static bool
+end_cmdbuf(struct zink_screen *screen, VkCommandBuffer cmdbuf)
+{
+   VkResult result;
+   VRAM_ALLOC_LOOP(result,
+      VKSCR(EndCommandBuffer)(cmdbuf),
+      if (result != VK_SUCCESS)
+         mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
+   );
+   return result == VK_SUCCESS;
+}
+
+/* ends the recording, without unsynchronized_cmdbuf; returns false when that failed */
+static bool
+end_cmdbufs(struct zink_screen *screen, struct zink_batch_state *bs)
+{
+   if (bs->has_work || bs->has_reordered_work)
+      sync_host_reads(screen, bs, bs->has_work ? bs->cmdbuf : bs->reordered_cmdbuf);
+   if (bs->has_work && !end_cmdbuf(screen, bs->cmdbuf))
+      return false;
+   if (bs->has_reordered_work) {
+      VkMemoryBarrier mb;
+      mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+      mb.pNext = NULL;
+      /* big sync hammer: everything here must complete before the main cmdbuf */
+      mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+      VKSCR(CmdPipelineBarrier)(bs->reordered_cmdbuf,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0, 1, &mb, 0, NULL, 0, NULL);
+      return end_cmdbuf(screen, bs->reordered_cmdbuf);
+   }
+   return true;
+}
+
+/* only the submit job ends this one: the app thread can still set has_unsync while the context flushes.
+ * It has copies and no pipelines, so its end never waits for a compile.
+ */
+static bool
+end_unsync_cmdbuf(struct zink_screen *screen, struct zink_batch_state *bs)
+{
+   if (!bs->has_unsync)
+      return true;
+   if (!bs->has_work && !bs->has_reordered_work)
+      sync_host_reads(screen, bs, bs->unsynchronized_cmdbuf);
+   return end_cmdbuf(screen, bs->unsynchronized_cmdbuf);
+}
+
 static void
 submit_queue(void *data, void *gdata, int thread_index)
 {
@@ -740,23 +806,6 @@ submit_queue(void *data, void *gdata, int thread_index)
    };
    if (si[ZINK_SUBMIT_CMDBUF].waitSemaphoreCount)
       si[ZINK_SUBMIT_CMDBUF].pNext = &sem_submit;
-   {
-      VkCommandBuffer sync_cmdbuf = bs->has_work ? bs->cmdbuf :
-                                                   bs->has_reordered_work ? bs->reordered_cmdbuf :
-                                                                            bs->has_unsync ? bs->unsynchronized_cmdbuf :
-                                                                                             VK_NULL_HANDLE;
-      if (sync_cmdbuf && !bs->is_video) {
-         VkMemoryBarrier mb;
-         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-         mb.pNext = NULL;
-         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-         VKSCR(CmdPipelineBarrier)(sync_cmdbuf,
-                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   VK_PIPELINE_STAGE_HOST_BIT,
-                                   0, 1, &mb, 0, NULL, 0, NULL);
-      }
-   }
    VkCommandBuffer cmdbufs[3];
    unsigned c = 0;
    if (bs->has_unsync)
@@ -811,48 +860,12 @@ submit_queue(void *data, void *gdata, int thread_index)
          num_si--;
    }
 
-   VkResult result;
-   if (bs->has_work) {
-      VRAM_ALLOC_LOOP(result,
-         VKSCR(EndCommandBuffer)(bs->cmdbuf),
-         if (result != VK_SUCCESS) {
-            mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
-            bs->is_device_lost = true;
-            goto end;
-         }
-      );
-   }
-   if (bs->has_reordered_work) {
-      VkMemoryBarrier mb;
-      mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-      mb.pNext = NULL;
-      /* big sync hammer: everything here must complete before the main cmdbuf */
-      mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-      mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-      VKSCR(CmdPipelineBarrier)(bs->reordered_cmdbuf,
-                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                 0, 1, &mb, 0, NULL, 0, NULL);
-      VRAM_ALLOC_LOOP(result,
-         VKSCR(EndCommandBuffer)(bs->reordered_cmdbuf),
-         if (result != VK_SUCCESS) {
-            mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
-            bs->is_device_lost = true;
-            goto end;
-         }
-      );
-   }
-   if (bs->has_unsync) {
-      VRAM_ALLOC_LOOP(result,
-         VKSCR(EndCommandBuffer)(bs->unsynchronized_cmdbuf),
-         if (result != VK_SUCCESS) {
-            mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
-            bs->is_device_lost = true;
-            goto end;
-         }
-      );
+   if ((bs->ended ? bs->end_failed : !end_cmdbufs(screen, bs)) || !end_unsync_cmdbuf(screen, bs)) {
+      bs->is_device_lost = true;
+      goto end;
    }
 
+   VkResult result;
    simple_mtx_lock(screen->queue_lock);
    /* wait for the other queue's last submission; this must happen under the lock so no submission can come in between */
    if (screen->last_submit_id && screen->last_submit_is_video != bs->is_video) {
@@ -1102,6 +1115,10 @@ zink_end_batch(struct zink_context *ctx)
 
    ctx->queued_batches++;
    ctx->hud.frame_submits_current++;
+   /* all contexts share the flush thread: a long wait there would hold up their submits too */
+   bs->ended = bs->new_pipelines && screen->driver_workarounds.end_waits_for_compiles;
+   bs->new_pipelines = false;
+   bs->end_failed = bs->ended && !end_cmdbufs(screen, bs);
    if (screen->threaded_submit) {
       util_queue_add_job(&screen->flush_queue, bs, &bs->flush_completed,
                          submit_queue, NULL, 0);

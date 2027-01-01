@@ -1802,6 +1802,7 @@ precompile_compute_job(void *data, void *gdata, int thread_index)
    zink_screen_get_pipeline_cache(screen, &comp->base, true);
    if (comp->base.can_precompile)
       comp->base_pipeline = zink_create_compute_pipeline(screen, comp, NULL);
+   comp->new_pipeline = true;
    comp->base.precompile_done = true;
    if (comp->base_pipeline)
       zink_screen_update_pipeline_cache(screen, &comp->base, true);
@@ -2045,6 +2046,7 @@ zink_get_compute_pipeline(struct zink_screen *screen,
          goto out;
       }
       VkPipeline pipeline = zink_create_compute_pipeline(screen, comp, state);
+      comp->new_pipeline = true;
 
       if (pipeline == VK_NULL_HANDLE) {
          simple_mtx_unlock(&comp->cache_lock);

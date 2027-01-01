@@ -3383,6 +3383,8 @@ init_driver_workarounds(struct zink_screen *screen)
    else if (zink_debug & ZINK_DEBUG_NORP)
       screen->driver_workarounds.track_renderpasses = false;
 
+   screen->driver_workarounds.end_waits_for_compiles = zink_driverid(screen) == VK_DRIVER_ID_MESA_KOSMICKRISP;
+
    /* these drivers can successfully do INVALID <-> LINEAR dri3 modifier swap */
    switch (zink_driverid(screen)) {
    case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
