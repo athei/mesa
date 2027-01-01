@@ -4035,19 +4035,10 @@ kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
    blob_write_bytes(blob, data->code, code_size);
 }
 
-/* nir_deserialize() trusts its input, and damaged state counts wrong, so a
- * hash covers both */
-static uint64_t
-kk_fs_stats_hash(const struct kk_fs_stats_info *info, const void *nir)
-{
-   return XXH64(nir, info->nir_size, XXH64(info, sizeof(*info), 0));
-}
-
 static void
 kk_fs_stats_serialize(const struct kk_fs_stats *stats, struct blob *blob)
 {
    blob_write_bytes(blob, &stats->info, sizeof(stats->info));
-   blob_write_uint64(blob, kk_fs_stats_hash(&stats->info, stats->nir));
    blob_write_bytes(blob, stats->nir, stats->info.nir_size);
 }
 
@@ -4056,6 +4047,11 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
                     struct blob *blob)
 {
    struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
+
+   /* The hash of all that follows, see kk_deserialize_shader() */
+   uint64_t hash = 0;
+   blob_write_uint64(blob, hash);
+   const size_t start = blob->size;
 
    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
    kk_msl_serialize(&shader->msl_data[shader->info.stage], blob);
@@ -4075,26 +4071,24 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
    if (shader->info.has_fs_stats)
       kk_fs_stats_serialize(&shader->fs_stats, blob);
 
-   return !blob->out_of_memory;
+   if (blob->out_of_memory)
+      return false;
+
+   /* A blob without data only takes the size */
+   if (blob->data) {
+      hash = XXH64(blob->data + start, blob->size - start, 0);
+      blob_overwrite_bytes(blob, start - sizeof(hash), &hash, sizeof(hash));
+   }
+   return true;
 }
 
 static VkResult
 kk_fs_stats_deserialize(struct blob_reader *blob, struct kk_fs_stats *stats)
 {
-   struct kk_fs_stats_info info = {0};
-   blob_copy_bytes(blob, &info, sizeof(info));
-   const uint64_t hash = blob_read_uint64(blob);
-   const void *nir = blob_read_bytes(blob, info.nir_size);
-   if (blob->overrun || info.nir_size == 0 ||
-       kk_fs_stats_hash(&info, nir) != hash)
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-
-   stats->nir = ralloc_memdup(NULL, nir, info.nir_size);
-   if (stats->nir == NULL)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   memcpy(&stats->info, &info, sizeof(info));
-   return VK_SUCCESS;
+   blob_copy_bytes(blob, &stats->info, sizeof(stats->info));
+   const uint32_t nir_size = stats->info.nir_size;
+   stats->nir = ralloc_memdup(NULL, blob_read_bytes(blob, nir_size), nir_size);
+   return stats->nir ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
 static VkResult
@@ -4104,21 +4098,8 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
    const uint32_t uncompressed_size = blob_read_uint32(blob);
    const uint32_t language_version = blob_read_uint32(blob);
    const char *code = blob_read_bytes(blob, code_size);
-   if (blob->overrun || (code_size == 0 && uncompressed_size != 0))
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-
    if (code_size == 0)
       return VK_SUCCESS;
-
-   /* Metal throws an exception for a version it does not know */
-   if (language_version != MSL_VERSION_3_0 &&
-       language_version != MSL_VERSION_3_2 &&
-       language_version != MSL_VERSION_NEWEST)
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-
-   /* Text that is not compressed is used as it is */
-   if (uncompressed_size == 0 && code[code_size - 1] != '\0')
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
    data->code = ralloc_memdup(NULL, code, code_size);
    if (data->code == NULL)
@@ -4139,17 +4120,16 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
 {
    struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
 
+   /* A program keeps the data of its VkPipelineCache itself, without a
+    * checksum, so it can be damaged. What follows trusts the data, as do
+    * nir_deserialize() and Metal, which aborts at a value it does not know. */
+   const uint64_t hash = blob_read_uint64(blob);
+   if (blob->overrun ||
+       XXH64(blob->current, blob->end - blob->current, 0) != hash)
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
    struct kk_shader_info info;
    blob_copy_bytes(blob, &info, sizeof(info));
-   /* The stages index msl_data, and the vertex shader is not an additional
-    * one. The name's fields index the texts of a lost device's message. */
-   if (blob->overrun || (unsigned)info.stage >= MESA_SHADER_STAGES ||
-       info.name.stage != info.stage ||
-       info.name.hash_type > SHADER_INFO_HASH_TYPE_DXBC ||
-       (info.stage == MESA_SHADER_VERTEX &&
-        (info.vs.additional_stages_bits >= BITFIELD_BIT(MESA_SHADER_STAGES) ||
-         (info.vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_VERTEX)))))
-      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    struct kk_shader *shader = vk_shader_zalloc(
       &dev->vk, &kk_shader_ops, info.stage, pAllocator, sizeof(*shader));
@@ -4195,7 +4175,6 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
          goto fail;
    }
 
-   /* Not for an entry that was rejected above */
    kk_device_lock_atomic64(dev, shader->info.atomic64_locked);
 
    if (info.stage == MESA_SHADER_COMPUTE || info.stage == MESA_SHADER_VERTEX)
