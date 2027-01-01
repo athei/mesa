@@ -31,6 +31,9 @@ mtl_device_create()
       for (uint32_t i = 0u; i < device_count; ++i) {
          if ([devs[i] supportsFamily:MTLGPUFamilyMetal4]) {
             device = (mtl_device *)[devs[i] retain];
+            /* Let Metal use as many threads as it can for the compiles of
+             * kk_compile_queue. */
+            devs[i].shouldMaximizeConcurrentCompilation = YES;
             break;
          }
       }
