@@ -2284,7 +2284,8 @@ decompose_attribs(nir_shader *nir, uint32_t decomposed_attrs, uint32_t decompose
       state.needs_w = (decomposed_attrs_without_w & BITFIELD_BIT(location)) != 0 && num_components == 4;
       for (unsigned i = 0; i < (state.needs_w ? num_components - 1 : num_components); i++) {
          split[i+1] = nir_variable_clone(var, nir);
-         nir_variable_set_namef(nir, split[i+1], "%s_split%u", var->name, i);
+         if (var->name)
+            nir_variable_set_namef(nir, split[i+1], "%s_split%u", var->name, i);
          if (decomposed_attrs_without_w & BITFIELD_BIT(location))
             split[i+1]->type = !i && num_components == 4 ? var->type : new_type;
          else
@@ -6406,7 +6407,8 @@ zink_shader_tcs_init(struct zink_screen *screen, struct zink_shader *zs, nir_sha
       const struct glsl_type *in_type = var->type;
       const struct glsl_type *out_type = var->type;
       char buf[1024];
-      snprintf(buf, sizeof(buf), "%s_out", var->name);
+      if (var->name)
+         snprintf(buf, sizeof(buf), "%s_out", var->name);
       if (!nir_is_arrayed_io(var, MESA_SHADER_TESS_EVAL)) {
          const struct glsl_type *type = var->type;
          in_type = glsl_array_type(type, 32 /* MAX_PATCH_VERTICES */, 0);
@@ -6414,7 +6416,7 @@ zink_shader_tcs_init(struct zink_screen *screen, struct zink_shader *zs, nir_sha
       }
 
       nir_variable *in = nir_variable_create(nir, nir_var_shader_in, in_type, var->name);
-      nir_variable *out = nir_variable_create(nir, nir_var_shader_out, out_type, buf);
+      nir_variable *out = nir_variable_create(nir, nir_var_shader_out, out_type, var->name ? buf : NULL);
       out->data.location = in->data.location = var->data.location;
       out->data.location_frac = in->data.location_frac = var->data.location_frac;
 
@@ -6512,11 +6514,11 @@ void
 zink_shader_serialize_blob(nir_shader *nir, struct blob *blob)
 {
    blob_init(blob);
-#ifndef NDEBUG
+   /* NIR from the GLSL disk cache has lost the names of the inputs and
+    * outputs. With names in the SPIR-V, the driver's pipeline cache would miss
+    * every shader of a program that comes from that cache for the first time.
+    */
    bool strip = !(zink_debug & (ZINK_DEBUG_NIR | ZINK_DEBUG_SPIRV | ZINK_DEBUG_TGSI));
-#else
-   bool strip = false;
-#endif
    nir_serialize(blob, nir, strip);
 }
 
