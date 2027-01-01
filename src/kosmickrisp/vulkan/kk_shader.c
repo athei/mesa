@@ -1108,6 +1108,40 @@ kk_nir_skip_masked_samples(nir_shader *nir, uint32_t sample_mask)
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+static bool
+keep_coverage(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_SAMPLE_MASK)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_store_var(b, data, intr->src[0].ssa, 0x1);
+   return true;
+}
+
+/* KK_WORKAROUND_7 for the coverage that the shader returns */
+static bool
+kk_nir_discard_uncovered(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_variable *coverage =
+      nir_local_variable_create(impl, glsl_uint_type(), "coverage");
+   nir_shader_intrinsics_pass(nir, keep_coverage, nir_metadata_control_flow,
+                              coverage);
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_store_var(&b, coverage, nir_imm_int(&b, ~0), 0x1);
+
+   b.cursor = nir_after_impl(impl);
+   nir_def *bit = nir_ishl(&b, nir_imm_int(&b, 1), nir_load_sample_id(&b));
+   nir_discard_if(
+      &b, nir_ieq_imm(&b, nir_iand(&b, nir_load_var(&b, coverage), bit), 0));
+
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   return true;
+}
+
 static void
 kk_lower_fs(struct kk_device *dev, nir_shader *nir,
             const struct vk_graphics_pipeline_state *state, bool culls,
@@ -1188,6 +1222,21 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, msl_nir_fs_io_types);
 
+   /* Also what other passes add later: the cull distances, see
+    * msl_nir_lower_clip_cull_distance(), and stippled lines */
+   const bool discards =
+      nir->info.fs.uses_discard || culls ||
+      (state->ms && state->ms->alpha_to_coverage_enable && !metal_atoc) ||
+      (state->rs && state->rs->line.stipple.enable);
+
+   /* KK_WORKAROUND_7 */
+   const bool loses_coverage =
+      !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(7)) &&
+      nir->info.fs.early_fragment_tests && (discards || !multisampled);
+   if (loses_coverage &&
+       (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
+      NIR_PASS(_, nir, kk_nir_discard_uncovered);
+
    if (state->ms && (~state->ms->sample_mask &
                      BITFIELD_MASK(state->ms->rasterization_samples))) {
 
@@ -1195,13 +1244,6 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
        * coverage below from those of the shader. */
       if (multisampled)
          kk_nir_use_tested_coverage(nir);
-
-      /* Also what other passes add later: the cull distances, see
-       * msl_nir_lower_clip_cull_distance(), and stippled lines */
-      const bool discards =
-         nir->info.fs.uses_discard || culls ||
-         (state->ms->alpha_to_coverage_enable && !metal_atoc) ||
-         (state->rs && state->rs->line.stipple.enable);
 
       /* Only a write to memory shows the runs, and with one Metal has a run for
        * each covered sample. kk_nir_lower_pixel_writes() already picks one of
@@ -1213,7 +1255,7 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
 
       /* KK_WORKAROUND_7 */
       if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(7)) &&
-          (!nir->info.fs.early_fragment_tests || discards)) {
+          (!nir->info.fs.early_fragment_tests || loses_coverage)) {
          nir_function_impl *entrypoint = nir_shader_get_entrypoint(nir);
          nir_builder b = nir_builder_at(nir_after_impl(entrypoint));
 

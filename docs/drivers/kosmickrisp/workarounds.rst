@@ -772,13 +772,15 @@ In a similar fashion to 2 workarounds below this one, we do a conditional
 discard at the end discarding fragments not covered by the coverage_mask.
 
 With ``[[early_fragment_tests]]`` Metal follows the sample_mask out, but not in a
-function that can discard: the color of samples that are not in the mask is
-stored then. Seen on M5 Max with macOS 27.3.1 and 2, 4 and 8 samples. So the
-discard at the end is also there for a function with both.
+function that can discard, nor on a target with one sample: the color of samples
+that are not in the mask is stored then. Seen on M5 Max with macOS 27.3.1 and 1,
+2, 4 and 8 samples. So the discard at the end is also there for these functions.
+There it tests the mask that the shader writes as well.
 
 | Log:
 | 2026-02-05: Workaround implemented
 | 2026-12-31: Also for functions with early fragment tests and a discard
+| 2026-12-31: Also for the shader's own mask, and at one sample
 
 KK_WORKAROUND_6
 ---------------
