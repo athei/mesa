@@ -25,6 +25,7 @@
 #include "nir_builder.h"
 #include "nir_control_flow.h"
 #include "nir_lower_blend.h"
+#include "nir_serialize.h"
 
 #include "poly/nir/poly_nir.h"
 
@@ -33,6 +34,9 @@
 #include "vk_graphics_state.h"
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_pipeline.h"
+
+#define XXH_INLINE_ALL
+#include "util/xxhash.h"
 
 #ifdef HAVE_ZLIB
 #include <zlib.h>
@@ -1667,48 +1671,69 @@ kk_msl_free(struct msl_compile_data *data)
    memset(data, 0, sizeof(*data));
 }
 
-/* Stores the MSL text compressed, in an allocation of its exact size: a
- * pipeline keeps it for its lifetime and pipeline caches serialize it.
- * Returns false when out of memory. */
-static bool
-kk_msl_store(const char *msl, enum msl_language_version language_version,
-             struct msl_compile_data *data)
+/* Copies data compressed, in an allocation of its exact size: a pipeline keeps
+ * it for its lifetime and pipeline caches serialize it. *unpacked_size is 0
+ * when it did not get smaller and is as it was. Returns NULL when out of
+ * memory. */
+static void *
+kk_pack(const void *data, size_t size, bool fast, uint32_t *packed_size,
+        uint32_t *unpacked_size)
 {
-   data->language_version = language_version;
-
-   size_t size = strlen(msl) + 1;
    if (size > UINT32_MAX)
-      return false;
+      return NULL;
 
 #ifdef HAVE_ZLIB
    uLongf bound = compressBound(size);
    Bytef *compressed = malloc(bound);
    if (compressed == NULL)
-      return false;
+      return NULL;
 
    uLongf compressed_size = bound;
-   if (compress2(compressed, &compressed_size, (const Bytef *)msl, size,
-                 Z_DEFAULT_COMPRESSION) == Z_OK &&
+   if (compress2(compressed, &compressed_size, data, size,
+                 fast ? Z_BEST_SPEED : Z_DEFAULT_COMPRESSION) == Z_OK &&
        compressed_size < size) {
-      data->code = ralloc_memdup(NULL, compressed, compressed_size);
+      void *packed = ralloc_memdup(NULL, compressed, compressed_size);
       free(compressed);
-      if (data->code == NULL)
-         return false;
-
-      data->code_size = compressed_size;
-      data->uncompressed_size = size;
-      return true;
+      *packed_size = compressed_size;
+      *unpacked_size = size;
+      return packed;
    }
    free(compressed);
 #endif
 
-   data->code = ralloc_memdup(NULL, msl, size);
-   if (data->code == NULL)
-      return false;
+   *packed_size = size;
+   *unpacked_size = 0;
+   return ralloc_memdup(NULL, data, size);
+}
 
-   data->code_size = size;
-   data->uncompressed_size = 0;
-   return true;
+/* The data of kk_pack() in an allocation for free(), NULL when it is damaged
+ * or out of memory. Only for an unpacked_size other than 0. */
+static void *
+kk_unpack(const void *packed, uint32_t packed_size, uint32_t unpacked_size)
+{
+#ifdef HAVE_ZLIB
+   void *data = malloc(unpacked_size);
+   if (data == NULL)
+      return NULL;
+
+   uLongf size = unpacked_size;
+   if (uncompress(data, &size, packed, packed_size) == Z_OK &&
+       size == unpacked_size)
+      return data;
+   free(data);
+#endif
+   return NULL;
+}
+
+/* Returns false when out of memory. */
+static bool
+kk_msl_store(const char *msl, enum msl_language_version language_version,
+             struct msl_compile_data *data)
+{
+   data->language_version = language_version;
+   data->code = kk_pack(msl, strlen(msl) + 1, false, &data->code_size,
+                        &data->uncompressed_size);
+   return data->code != NULL;
 }
 
 /* nir_to_msl names every entry point this */
@@ -1728,22 +1753,12 @@ kk_msl_new_library(struct kk_device *device,
    const char *msl = data->code;
    char *text = NULL;
    if (data->uncompressed_size != 0) {
-#ifdef HAVE_ZLIB
-      text = malloc(data->uncompressed_size);
-      if (text == NULL)
-         return NULL;
-
-      uLongf size = data->uncompressed_size;
-      if (uncompress((Bytef *)text, &size, (const Bytef *)data->code,
-                     data->code_size) != Z_OK ||
-          size != data->uncompressed_size || text[size - 1] != '\0') {
+      text = kk_unpack(data->code, data->code_size, data->uncompressed_size);
+      if (text == NULL || text[data->uncompressed_size - 1] != '\0') {
          free(text);
          return NULL;
       }
       msl = text;
-#else
-      return NULL;
-#endif
    }
 
    char *variant = NULL;
@@ -1821,7 +1836,7 @@ kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
    kk_msl_free(&shader->gs_main);
    kk_msl_free(&shader->gs_count);
    kk_msl_free(&shader->gs_pre);
-   kk_msl_free(&shader->fs_stats);
+   ralloc_free(shader->fs_stats.nir);
 
    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
 }
@@ -2238,19 +2253,42 @@ kk_nir_count_fs_invocations(nir_shader *nir,
    nir_progress(true, impl, nir_metadata_none);
 }
 
+static struct kk_msl_state
+kk_get_msl_state(const struct vk_graphics_pipeline_state *state)
+{
+   struct kk_msl_state msl = {
+      .multisampled =
+         state && state->ms && state->ms->rasterization_samples > 1,
+   };
+
+   /* If the attachment is unused, default to 4 to avoid issues with alpha to
+    * coverage with unused attachments. */
+   memset(msl.rt_components, 4, sizeof(msl.rt_components));
+   for (uint32_t i = 0u; state && i < state->rp->color_attachment_count; ++i) {
+      uint8_t logical_index = kk_get_logical_color_att_index(state, i);
+      if (logical_index == MESA_VK_ATTACHMENT_UNUSED)
+         continue;
+
+      enum pipe_format format =
+         vk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
+      if (format != PIPE_FORMAT_NONE)
+         msl.rt_components[logical_index] =
+            util_format_get_nr_components(format);
+   }
+   return msl;
+}
+
 /* Consumes nir. <stage> is the stage of the application's shader, which
  * nir->info.stage no longer is for the stages that run as kernels. Returns
  * false when out of memory.
  */
 static bool
 kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
-               mesa_shader_stage stage,
-               const struct vk_graphics_pipeline_state *state,
+               mesa_shader_stage stage, const struct kk_msl_state *state,
                struct msl_compile_data *data, uint8_t *atomic64_locked,
                const bool apply_wa19)
 {
-   const bool multisampled =
-      state && state->ms && state->ms->rasterization_samples > 1;
+   const bool multisampled = state->multisampled;
 
    NIR_PASS(_, nir, kk_nir_lower_poly);
    NIR_PASS(_, nir, kk_nir_lower_atomic64, atomic64_locked,
@@ -2286,23 +2324,8 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
       translate_options.disabled_workarounds |= BITFIELD64_BIT(19);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
-         /* If the attachment is unused, default to 4 to avoid issues with alpha
-          * to coverage with unused attachments. */
-         translate_options.rts_component_count[i] = 4;
-      }
-      for (uint32_t i = 0u; i < state->rp->color_attachment_count; ++i) {
-         uint8_t logical_index = kk_get_logical_color_att_index(state, i);
-         if (logical_index == MESA_VK_ATTACHMENT_UNUSED) {
-            continue;
-         }
-         enum pipe_format format =
-            vk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
-         if (format != PIPE_FORMAT_NONE) {
-            translate_options.rts_component_count[logical_index] =
-               util_format_get_nr_components(format);
-         }
-      }
+      for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i)
+         translate_options.rts_component_count[i] = state->rt_components[i];
    }
 
    /* nir_to_msl returns its string buffer at the capacity it doubled to, up to
@@ -2319,6 +2342,65 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    ralloc_free(nir);
 
    return stored;
+}
+
+/* Returns false when out of memory. */
+static bool
+kk_fs_stats_store(const nir_shader *nir, const struct kk_msl_state *msl,
+                  const struct vk_multisample_state *ms, bool per_sample,
+                  struct kk_fs_stats *stats)
+{
+   /* The padding too: the cache data holds all of info */
+   memset(stats, 0, sizeof(*stats));
+   stats->info.msl = *msl;
+   stats->info.per_sample = per_sample;
+   if (ms != NULL) {
+      stats->info.has_ms = true;
+      stats->info.samples = ms->rasterization_samples;
+      stats->info.sample_mask = ms->sample_mask;
+   }
+
+   /* Not stripped: that also leaves out locations of variables */
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, false);
+   if (!blob.out_of_memory)
+      stats->nir = kk_pack(blob.data, blob.size, true, &stats->info.nir_size,
+                           &stats->info.unpacked_size);
+   blob_finish(&blob);
+   return stats->nir != NULL;
+}
+
+/* The text that counts, for kk_msl_free(). Returns false when out of memory. */
+static bool
+kk_fs_stats_text(struct kk_device *dev, const struct kk_fs_stats *stats,
+                 struct msl_compile_data *text)
+{
+   const struct kk_fs_stats_info *info = &stats->info;
+   void *unpacked = NULL;
+   if (info->unpacked_size != 0) {
+      unpacked = kk_unpack(stats->nir, info->nir_size, info->unpacked_size);
+      if (unpacked == NULL)
+         return false;
+   }
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, unpacked ? unpacked : stats->nir,
+                    unpacked ? info->unpacked_size : info->nir_size);
+   nir_shader *nir = nir_deserialize(NULL, &kk_nir_options, &reader);
+   free(unpacked);
+
+   const struct vk_multisample_state ms = {
+      .rasterization_samples = info->samples,
+      .sample_mask = info->sample_mask,
+   };
+   kk_nir_count_fs_invocations(nir, info->has_ms ? &ms : NULL,
+                               info->per_sample);
+
+   /* The shader's own text has the same 64-bit atomics */
+   uint8_t atomic64_locked = 0;
+   return kk_compile_msl(kk_device_physical(dev), nir, MESA_SHADER_FRAGMENT,
+                         &info->msl, text, &atomic64_locked, false);
 }
 
 static bool
@@ -2364,6 +2446,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
 
    struct kk_shader *shader;
    bool stored = true;
+   const struct kk_msl_state msl_state = kk_get_msl_state(state);
 
    mesa_shader_stage stage = nir->info.stage;
    mesa_shader_stage next_stage = nir->info.next_stage;
@@ -2474,14 +2557,16 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
          memset(&count->info.cs, 0, sizeof(count->info.cs));
          count->xfb_info = NULL;
          NIR_PASS(_, count, kk_nir_guard_threads, true);
-         stored &= kk_compile_msl(pdev, count, stage, state, &shader->gs_count,
+         stored &= kk_compile_msl(pdev, count, stage, &msl_state,
+                                  &shader->gs_count,
                                   &shader->info.atomic64_locked, apply_wa19);
       } else {
          ralloc_free(count);
       }
 
       if (shader->info.gs.xfb)
-         stored &= kk_compile_msl(pdev, pre_gs, stage, state, &shader->gs_pre,
+         stored &= kk_compile_msl(pdev, pre_gs, stage, &msl_state,
+                                  &shader->gs_pre,
                                   &shader->info.atomic64_locked, false);
       else
          ralloc_free(pre_gs);
@@ -2490,7 +2575,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
       nir->xfb_info = NULL;
       NIR_PASS(_, nir, kk_nir_guard_threads, true);
-      stored &= kk_compile_msl(pdev, nir, stage, state, &shader->gs_main,
+      stored &= kk_compile_msl(pdev, nir, stage, &msl_state, &shader->gs_main,
                                &shader->info.atomic64_locked, apply_wa19);
 
       /* From here on, nir is the rasterization VS of the GS */
@@ -2513,19 +2598,17 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
     * create one only with pipelineStatisticsQuery */
    if (stage == MESA_SHADER_FRAGMENT &&
        dev->vk.enabled_features.pipelineStatisticsQuery) {
-      nir_shader *counted = nir_shader_clone(NULL, nir);
-      kk_nir_count_fs_invocations(counted, state ? state->ms : NULL,
-                                  fs_per_sample);
-      stored &= kk_compile_msl(pdev, counted, stage, state, &shader->fs_stats,
-                               &shader->info.atomic64_locked, false);
+      stored &= kk_fs_stats_store(nir, &msl_state, state ? state->ms : NULL,
+                                  fs_per_sample, &shader->fs_stats);
       shader->info.has_fs_stats = true;
    }
 
    /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched
     * through the buggy Metal entry point. */
    apply_wa19 &= next_stage == MESA_SHADER_GEOMETRY;
-   stored &= kk_compile_msl(pdev, nir, stage, state, &shader->msl_data[stage],
-                            &shader->info.atomic64_locked, apply_wa19);
+   stored &=
+      kk_compile_msl(pdev, nir, stage, &msl_state, &shader->msl_data[stage],
+                     &shader->info.atomic64_locked, apply_wa19);
 
    if (!stored) {
       kk_shader_destroy(&dev->vk, shader, pAllocator);
@@ -2868,8 +2951,11 @@ gather_graphics_pipeline_create_info(
       kk_msl_move(&vs->msl_data[stage], &s->msl_data[stage]);
 
       if (s->info.has_fs_stats) {
-         kk_msl_move(&vs->fs_stats, &s->fs_stats);
+         vs->fs_stats = s->fs_stats;
+         memset(&s->fs_stats, 0, sizeof(s->fs_stats));
          info->has_fs_stats = true;
+         /* The cache refuses an entry with the flag and without the NIR */
+         s->info.has_fs_stats = false;
       }
 
       info->vs.additional_stages_bits |= BITFIELD_BIT(stage);
@@ -2931,8 +3017,12 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
                        const enum mtl_pixel_format *color_formats,
                        bool fs_stats, bool *icb)
 {
+   struct msl_compile_data counting = {0};
+   if (fs_stats && !kk_fs_stats_text(device, &vs->fs_stats, &counting))
+      return NULL;
+
    const struct msl_compile_data *fs_data =
-      fs_stats ? &vs->fs_stats : &vs->msl_data[MESA_SHADER_FRAGMENT];
+      fs_stats ? &counting : &vs->msl_data[MESA_SHADER_FRAGMENT];
    mtl_render_pipeline_state *render = NULL;
    uint8_t missing_colors = 0u;
    for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
@@ -2949,8 +3039,10 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
    /* The vertex function's position is [[invariant]] */
    mtl_library *vertex_library =
       kk_msl_new_library(device, vs_data, 0u, true);
-   if (vertex_library == NULL)
+   if (vertex_library == NULL) {
+      kk_msl_free(&counting);
       return NULL;
+   }
 
    mtl_function_descriptor *vertex_function =
       mtl_new_library_function_descriptor(vertex_library, kk_msl_entrypoint);
@@ -3036,6 +3128,7 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
 destroy_vertex:
    mtl_release(vertex_function);
    mtl_release(vertex_library);
+   kk_msl_free(&counting);
 
    return render;
 }
@@ -3897,7 +3990,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    } else {
       if (empty_fs_index != UINT32_MAX) {
          struct kk_shader *empty = shaders[empty_fs_index];
-         kk_msl_free(&empty->fs_stats);
+         ralloc_free(empty->fs_stats.nir);
+         empty->fs_stats.nir = NULL;
          empty->info.has_fs_stats = false;
       }
       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
@@ -3941,6 +4035,22 @@ kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
    blob_write_bytes(blob, data->code, code_size);
 }
 
+/* nir_deserialize() trusts its input, and damaged state counts wrong, so a
+ * hash covers both */
+static uint64_t
+kk_fs_stats_hash(const struct kk_fs_stats_info *info, const void *nir)
+{
+   return XXH64(nir, info->nir_size, XXH64(info, sizeof(*info), 0));
+}
+
+static void
+kk_fs_stats_serialize(const struct kk_fs_stats *stats, struct blob *blob)
+{
+   blob_write_bytes(blob, &stats->info, sizeof(stats->info));
+   blob_write_uint64(blob, kk_fs_stats_hash(&stats->info, stats->nir));
+   blob_write_bytes(blob, stats->nir, stats->info.nir_size);
+}
+
 static bool
 kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
                     struct blob *blob)
@@ -3963,9 +4073,28 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
    if (gs && gs->xfb)
       kk_msl_serialize(&shader->gs_pre, blob);
    if (shader->info.has_fs_stats)
-      kk_msl_serialize(&shader->fs_stats, blob);
+      kk_fs_stats_serialize(&shader->fs_stats, blob);
 
    return !blob->out_of_memory;
+}
+
+static VkResult
+kk_fs_stats_deserialize(struct blob_reader *blob, struct kk_fs_stats *stats)
+{
+   struct kk_fs_stats_info info = {0};
+   blob_copy_bytes(blob, &info, sizeof(info));
+   const uint64_t hash = blob_read_uint64(blob);
+   const void *nir = blob_read_bytes(blob, info.nir_size);
+   if (blob->overrun || info.nir_size == 0 ||
+       kk_fs_stats_hash(&info, nir) != hash)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   stats->nir = ralloc_memdup(NULL, nir, info.nir_size);
+   if (stats->nir == NULL)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   memcpy(&stats->info, &info, sizeof(info));
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -4061,7 +4190,7 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    }
 
    if (info.has_fs_stats) {
-      result = kk_msl_deserialize(blob, &shader->fs_stats);
+      result = kk_fs_stats_deserialize(blob, &shader->fs_stats);
       if (result != VK_SUCCESS)
          goto fail;
    }

@@ -213,6 +213,30 @@ struct msl_compile_data {
    enum msl_language_version language_version;
 };
 
+/* What the MSL text of a shader takes from the graphics state */
+struct kk_msl_state {
+   bool multisampled;
+   uint8_t rt_components[MAX_DRAW_BUFFERS];
+};
+
+/* A fragment shader before its text, for the one that counts invocations. A
+ * draw in a pipeline statistics query makes that from it: few programs have
+ * such queries, and it takes as long as the shader's own text. */
+struct kk_fs_stats {
+   /* nir_serialize(), zlib-compressed when unpacked_size is not 0 */
+   void *nir;
+   struct kk_fs_stats_info {
+      uint32_t nir_size;
+      uint32_t unpacked_size;
+      /* The state that kk_nir_count_fs_invocations() and the text depend on */
+      struct kk_msl_state msl;
+      bool has_ms;
+      bool per_sample;
+      uint8_t samples;
+      uint16_t sample_mask;
+   } info;
+};
+
 struct kk_shader {
    struct vk_shader vk;
 
@@ -227,7 +251,7 @@ struct kk_shader {
    struct msl_compile_data gs_main;
    struct msl_compile_data gs_count;
    struct msl_compile_data gs_pre;
-   struct msl_compile_data fs_stats;
+   struct kk_fs_stats fs_stats;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
