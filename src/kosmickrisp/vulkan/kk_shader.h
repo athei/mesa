@@ -298,6 +298,7 @@ void kk_nir_use_tested_coverage(nir_shader *nir);
 struct nir_def *kk_nir_is_first_sample(struct nir_builder *b,
                                        uint32_t sample_mask);
 bool kk_nir_lower_sample_subgroups(nir_shader *nir);
+bool kk_nir_lower_sample_helpers(nir_shader *nir);
 struct nir_def *kk_nir_load_sample_zero(struct nir_builder *b);
 bool kk_nir_writes_texture(nir_shader *nir);
 bool kk_nir_lower_discarded_writes(nir_shader *nir);

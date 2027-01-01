@@ -75,3 +75,36 @@ kk_nir_lower_sample_subgroups(nir_shader *nir)
    return nir_shader_intrinsics_pass(nir, lower_subgroup,
                                      nir_metadata_control_flow, NULL);
 }
+
+static bool
+lower_helper(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_helper_invocation &&
+       intr->intrinsic != nir_intrinsic_is_helper_invocation)
+      return false;
+
+   kk_nir_use_tested_coverage(b->shader);
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), nir_load_sample_id(b));
+   nir_def *covered = nir_iand(b, nir_load_sample_mask_in(b), bit);
+   nir_def *helper = nir_ior(b, &intr->def, nir_ieq_imm(b, covered, 0));
+   nir_def_rewrite_uses_after(&intr->def, helper);
+   return true;
+}
+
+/* With early tests the SIMD-group of a sample also has threads whose pixel only
+ * covers other samples, and simd_is_helper_thread() is false for them. Metal
+ * drops what they write. In a shader that runs per sample they are helpers of
+ * this one: one that leaves those out of its subgroup operations then has the
+ * right subgroup. If the shader reads its coverage or a centroid input, the
+ * coverage here is the one from before the tests too, and a thread whose sample
+ * failed the depth test is still no helper.
+ *
+ * Run before the passes that change what the shader reads as its coverage. */
+bool
+kk_nir_lower_sample_helpers(nir_shader *nir)
+{
+   assert(nir->info.stage == MESA_SHADER_FRAGMENT);
+   return nir_shader_intrinsics_pass(nir, lower_helper,
+                                     nir_metadata_control_flow, NULL);
+}

@@ -1178,6 +1178,8 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
     * output read. I believe we do not need to lower it always, that is why it
     * goes here but need to double check. */
    const uint32_t partial_mask = kk_partial_sample_mask(state);
+   if (runs->per_sample && multisampled && nir->info.fs.early_fragment_tests)
+      NIR_PASS(_, nir, kk_nir_lower_sample_helpers);
    if (nir->info.fs.uses_sample_shading)
       NIR_PASS(_, nir, msl_nir_lower_sample_shading, partial_mask != 0,
                kk_physical_device_instance(pdev)->drirc.misc.d3d_sample_inputs);
