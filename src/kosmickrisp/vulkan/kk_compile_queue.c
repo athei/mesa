@@ -81,10 +81,13 @@ kk_compile_queue_init(struct kk_device *dev)
    cnd_init(&queue->finished);
    list_inithead(&queue->jobs);
 
-   /* A lower limit slows down programs that create on many threads: without
-    * the queue each of those compiled. */
+   /* Compiles on every CPU make frames of the program late that another thread
+    * draws meanwhile, so one in eight stays free. A much lower limit slows down
+    * programs that create on many threads: without the queue each of those
+    * compiled. */
+   const int cpus = util_get_cpu_caps()->nr_cpus;
    queue->max_threads =
-      CLAMP(util_get_cpu_caps()->nr_cpus, 1, (int)KK_COMPILE_MAX_THREADS);
+      CLAMP(cpus - cpus / 8, 1, (int)KK_COMPILE_MAX_THREADS);
 }
 
 void
