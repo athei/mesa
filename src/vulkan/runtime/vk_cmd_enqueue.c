@@ -39,13 +39,15 @@ vk_cmd_enqueue_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, commandBuffer);
 
+   if (vk_command_buffer_has_error(cmd_buffer))
+      return;
+
    struct vk_cmd_queue_entry *cmd =
       linear_zalloc_child(cmd_buffer->cmd_queue.ctx, sizeof(*cmd));
    if (!cmd)
-      return;
+      goto err;
 
    cmd->type = VK_CMD_DRAW_MULTI_EXT;
-   list_addtail(&cmd->cmd_link, &cmd_buffer->cmd_queue.cmds);
 
    cmd->u.draw_multi_ext.draw_count = drawCount;
    if (pVertexInfo) {
@@ -53,6 +55,8 @@ vk_cmd_enqueue_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
       cmd->u.draw_multi_ext.vertex_info =
          linear_alloc_child(cmd_buffer->cmd_queue.ctx,
                             sizeof(*cmd->u.draw_multi_ext.vertex_info) * drawCount);
+      if (!cmd->u.draw_multi_ext.vertex_info)
+         goto err;
 
       vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
          memcpy(&cmd->u.draw_multi_ext.vertex_info[i], draw,
@@ -62,6 +66,12 @@ vk_cmd_enqueue_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
    cmd->u.draw_multi_ext.instance_count = instanceCount;
    cmd->u.draw_multi_ext.first_instance = firstInstance;
    cmd->u.draw_multi_ext.stride = sizeof(*cmd->u.draw_multi_ext.vertex_info);
+
+   list_addtail(&cmd->cmd_link, &cmd_buffer->cmd_queue.cmds);
+   return;
+
+err:
+   vk_command_buffer_set_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -75,13 +85,15 @@ vk_cmd_enqueue_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, commandBuffer);
 
+   if (vk_command_buffer_has_error(cmd_buffer))
+      return;
+
    struct vk_cmd_queue_entry *cmd =
       linear_zalloc_child(cmd_buffer->cmd_queue.ctx, sizeof(*cmd));
    if (!cmd)
-      return;
+      goto err;
 
    cmd->type = VK_CMD_DRAW_MULTI_INDEXED_EXT;
-   list_addtail(&cmd->cmd_link, &cmd_buffer->cmd_queue.cmds);
 
    cmd->u.draw_multi_indexed_ext.draw_count = drawCount;
 
@@ -90,6 +102,8 @@ vk_cmd_enqueue_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
       cmd->u.draw_multi_indexed_ext.index_info =
          linear_alloc_child(cmd_buffer->cmd_queue.ctx,
                             sizeof(*cmd->u.draw_multi_indexed_ext.index_info) * drawCount);
+      if (!cmd->u.draw_multi_indexed_ext.index_info)
+         goto err;
 
       vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride) {
          cmd->u.draw_multi_indexed_ext.index_info[i].firstIndex = draw->firstIndex;
@@ -107,10 +121,18 @@ vk_cmd_enqueue_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
       cmd->u.draw_multi_indexed_ext.vertex_offset =
          linear_alloc_child(cmd_buffer->cmd_queue.ctx,
                             sizeof(*cmd->u.draw_multi_indexed_ext.vertex_offset));
+      if (!cmd->u.draw_multi_indexed_ext.vertex_offset)
+         goto err;
 
       memcpy(cmd->u.draw_multi_indexed_ext.vertex_offset, pVertexOffset,
              sizeof(*cmd->u.draw_multi_indexed_ext.vertex_offset));
    }
+
+   list_addtail(&cmd->cmd_link, &cmd_buffer->cmd_queue.cmds);
+   return;
+
+err:
+   vk_command_buffer_set_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
 }
 
 #ifdef VK_ENABLE_BETA_EXTENSIONS

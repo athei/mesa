@@ -278,7 +278,8 @@ enqueue_descriptor_template(struct vk_cmd_queue *queue, VkDescriptorUpdateTempla
    util_dynarray_append(&queue->update_templates, vktempl);
 }
 
-static void
+/* Returns false when out of memory */
+static bool
 enqueue_VkWriteDescriptorSet(struct vk_cmd_queue *queue, VkWriteDescriptorSet *dst, const VkWriteDescriptorSet *src)
 {
    switch (dst->descriptorType) {
@@ -288,6 +289,7 @@ enqueue_VkWriteDescriptorSet(struct vk_cmd_queue *queue, VkWriteDescriptorSet *d
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
       dst->pImageInfo = linear_alloc_child(queue->ctx, sizeof(VkDescriptorImageInfo) * dst->descriptorCount);
+      if (dst->pImageInfo == NULL) return false;
       memcpy((VkDescriptorImageInfo *)dst->pImageInfo,
              src->pImageInfo,
              sizeof(VkDescriptorImageInfo) * dst->descriptorCount);
@@ -295,6 +297,7 @@ enqueue_VkWriteDescriptorSet(struct vk_cmd_queue *queue, VkWriteDescriptorSet *d
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
       dst->pTexelBufferView = linear_alloc_child(queue->ctx, sizeof(VkBufferView) * dst->descriptorCount);
+      if (dst->pTexelBufferView == NULL) return false;
       memcpy((VkBufferView *)dst->pTexelBufferView,
              src->pTexelBufferView,
              sizeof(VkBufferView) * dst->descriptorCount);
@@ -304,6 +307,7 @@ enqueue_VkWriteDescriptorSet(struct vk_cmd_queue *queue, VkWriteDescriptorSet *d
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
       dst->pBufferInfo = linear_zalloc_child(queue->ctx, sizeof(VkDescriptorBufferInfo) * dst->descriptorCount);
+      if (dst->pBufferInfo == NULL) return false;
       memcpy((VkDescriptorBufferInfo *)dst->pBufferInfo,
              src->pBufferInfo,
              sizeof(VkDescriptorBufferInfo) * dst->descriptorCount);
@@ -312,6 +316,7 @@ enqueue_VkWriteDescriptorSet(struct vk_cmd_queue *queue, VkWriteDescriptorSet *d
       break;
    }
 
+   return true;
 }
 
 static unsigned
@@ -344,6 +349,7 @@ vk_descriptor_type_update_size(VkDescriptorType type)
    }
 }
 
+/* Returns NULL when out of memory */
 static void *
 enqueue_push_descriptor_template_data(struct vk_cmd_queue *queue, VkDescriptorUpdateTemplate vktempl, const uint8_t *pData)
 {
@@ -376,6 +382,8 @@ enqueue_push_descriptor_template_data(struct vk_cmd_queue *queue, VkDescriptorUp
    }
 
    uint8_t *out_pData = linear_alloc_child(queue->ctx, data_size);
+   if (out_pData == NULL)
+      return NULL;
 
    /* Now walk the template again, copying what we actually need */
    for (unsigned i = 0; i < templ->entry_count; ++i) {
@@ -679,6 +687,7 @@ def get_param_copy(builder, command, types, src_parent_access, dst_parent_access
             builder.add("%s = linear_strdup(queue->ctx, %s);" % (dst, src))
         case ParamCategory.DESCRIPTOR_UPDATE_TEMPLATE_DATA:
             builder.add("%s = enqueue_push_descriptor_template_data(queue, %sdescriptorUpdateTemplate, %s);" % (dst, src_parent_access, src))
+            builder.add("if (%s == NULL) return NULL;" % (dst))
         case ParamCategory.DESCRIPTOR_UPDATE_TEMPLATE:
                 builder.add("%s = %s;" % (dst, src))
                 builder.add("enqueue_descriptor_template(queue, %s);" % (src))
@@ -749,7 +758,7 @@ def get_param_copy(builder, command, types, src_parent_access, dst_parent_access
                             get_param_copy(builder, command, types, "%s->" % (tmp_src_name), "%s->" % (tmp_dst_name), member, dst_initialized=True)
 
                     if struct_info.has_explicit_copy:
-                        builder.add("enqueue_%s(queue, %s, %s);" % (param.type, tmp_dst_name, tmp_src_name))
+                        builder.add("if (!enqueue_%s(queue, %s, %s)) return NULL;" % (param.type, tmp_dst_name, tmp_src_name))
                     else:
                         for member in types[param.type].members:
                             category = categorize_param(command, types, param.type, member)
