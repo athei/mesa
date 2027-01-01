@@ -82,14 +82,26 @@ ${e.prefixed_name('kk_cmd_tramp')}(${e.decl_params()})
       vk_cmd_enqueue_unless_primary_device_entrypoints.${e.name}(${e.call_params()});
       return;
     }
+    if (cmd->postponed) {
+      vk_cmd_enqueue_device_entrypoints.${e.name}(${e.call_params()});
+      return;
+    }
 
     dev->vk.dispatch_table.${e.name}(${e.call_params()});
     if (!cmd->one_time_submit) {
       vk_cmd_enqueue_device_entrypoints.${e.name}(${e.call_params()});
     }
+    % if e.name == 'CmdBindPipeline':
+    else {
+      cmd->postponed = kk_cmd_bound_unfinished(cmd, ${e.params[1].name});
+    }
+    % endif
     % else:
     if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
       return vk_cmd_enqueue_unless_primary_device_entrypoints.${e.name}(${e.call_params()});
+    }
+    if (cmd->postponed) {
+      return vk_cmd_enqueue_device_entrypoints.${e.name}(${e.call_params()});
     }
 
     VkResult result = dev->vk.dispatch_table.${e.name}(${e.call_params()});

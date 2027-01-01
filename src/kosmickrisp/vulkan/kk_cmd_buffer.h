@@ -467,6 +467,17 @@ struct kk_cmd_buffer {
    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
     * enqueueing in the trampolines since they can never be replayed. */
    bool one_time_submit;
+   /* Set when the application binds a pipeline that still compiles, in a
+    * primary command buffer with one_time_submit. Its later commands only go
+    * into the command queue, and vkEndCommandBuffer encodes them, after what
+    * was encoded before. So the wait for the pipeline does not hold up the
+    * thread that records, which often creates the next pipeline, and the
+    * pipelines of the command buffer compile side by side.
+    *
+    * The queue copies what the commands point to and holds references to the
+    * layouts and templates they name. Other objects and descriptor sets may not
+    * be destroyed or changed before the command buffer has run. */
+   bool postponed;
    /* Metal command buffers are single-shot: a resubmission must re-record
     * by replaying the enqueued commands (see rerecord_cmd_buffer). */
    bool submitted;
@@ -510,6 +521,10 @@ VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
 
 extern const struct vk_command_buffer_ops kk_cmd_buffer_ops;
+
+/* Whether the pipeline bound to the bind point still compiles */
+bool kk_cmd_bound_unfinished(const struct kk_cmd_buffer *cmd,
+                             VkPipelineBindPoint bind_point);
 
 static inline struct kk_device *
 kk_cmd_buffer_device(struct kk_cmd_buffer *cmd)

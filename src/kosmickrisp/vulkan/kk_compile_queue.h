@@ -9,6 +9,7 @@
 
 #include "c11/threads.h"
 #include "util/list.h"
+#include "util/u_atomic.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -57,6 +58,12 @@ struct kk_compile_queue {
    bool stopped;
    thrd_t threads[KK_COMPILE_MAX_THREADS];
 };
+
+static inline bool
+kk_compile_job_is_done(const struct kk_compile_job *job)
+{
+   return p_atomic_read(&job->state) == KK_COMPILE_DONE;
+}
 
 void kk_compile_queue_init(struct kk_device *dev);
 

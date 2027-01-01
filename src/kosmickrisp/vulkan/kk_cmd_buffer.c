@@ -286,6 +286,7 @@ kk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    vk_command_buffer_reset(&cmd->vk);
    cmd->submitted = false;
    cmd->one_time_submit = false;
+   cmd->postponed = false;
 }
 
 const struct vk_command_buffer_ops kk_cmd_buffer_ops = {
@@ -347,9 +348,34 @@ kk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
+   if (cmd->postponed) {
+      struct kk_device *dev = kk_cmd_buffer_device(cmd);
+
+      /* With an error, such as no memory for the queue, commands are missing
+       * and the command buffer is invalid. */
+      if (!vk_command_buffer_has_error(&cmd->vk))
+         vk_cmd_queue_execute(&cmd->vk.cmd_queue, commandBuffer,
+                              &dev->vk.dispatch_table);
+      vk_cmd_queue_reset(&cmd->vk.cmd_queue);
+      cmd->postponed = false;
+   }
+
    end_recording(cmd, true);
 
    return vk_command_buffer_end(&cmd->vk);
+}
+
+bool
+kk_cmd_bound_unfinished(const struct kk_cmd_buffer *cmd,
+                        VkPipelineBindPoint bind_point)
+{
+   /* The vertex shader has the pipelines of all graphics stages */
+   const struct kk_shader *shader =
+      cmd->state.shaders[bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
+                            ? MESA_SHADER_COMPUTE
+                            : MESA_SHADER_VERTEX];
+
+   return shader && !kk_compile_job_is_done(&shader->compile);
 }
 
 void
